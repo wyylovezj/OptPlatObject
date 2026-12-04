@@ -30,6 +30,7 @@ import ReportExportPage from '@/components/weekyReportPM/ReportExportPage.vue'
 import ReportPersonnelPage from '@/components/weekyReportPM/ReportPersonnelPage.vue'
 import WeekManagePage from '@/components/weekyReportPM/WeekManagePage.vue'
 import TodoPage from '@/components/systemManage/TodoPage.vue'
+import ItsmTopologyPage from '@/itsm/ItsmTopologyPage.vue'
 
 
 // 创建路由实例
@@ -500,6 +501,50 @@ const router = createRouter({
         title: '监控大屏',
         breadcrumb: '监控大屏',
       },
+    },
+    /**
+     * 应用系统网络访问关系拓扑路由
+     * @path /itsm
+     * @name Itsm
+     * @redirect 重定向到网络拓扑页面
+     * @requiresAuth true - 需要认证
+     * @title ITSM
+     * @breadcrumb ITSM
+     * @permission itsm:manage
+     */
+    {
+      path: '/itsm',
+      name: 'Itsm',
+      redirect: (to) => {
+        return to.path + '/networkTopology'
+      },
+      meta: {
+        requiresAuth: true,
+        title: 'ITSM',
+        breadcrumb: 'ITSM',
+        permission: 'itsm:manage',
+      },
+      children: [
+        /**
+         * 网络访问关系拓扑页面路由
+         * @path networkTopology
+         * @name ItsmNetworkTopology
+         * @requiresAuth true - 需要认证
+         * @title 网络拓扑
+         * @breadcrumb 网络拓扑
+         */
+        {
+          path: 'networkTopology',
+          name: 'ItsmNetworkTopology',
+          component: ItsmTopologyPage,
+          meta: {
+            requiresAuth: true,
+            title: '网络拓扑',
+            breadcrumb: '网络拓扑',
+            permission: 'itsm:topology',
+          },
+        },
+      ],
     },
     /**
      * 404页面路由
