@@ -21,6 +21,8 @@ import { computed, onBeforeUnmount, onMounted, watch, h, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { useNotificationSSE } from '@/utils/useNotificationSSE'
 import { marked } from 'marked'
+import { syncCalendarVersion, saveCalendarPromptChoice } from '@/api/calendarVersionApi.js'
+import { LUNAR_JS_VERSION } from '@/utils/version.js'
 
 // 获取store实例
 const authStore = useAuthStore()
@@ -482,24 +484,85 @@ const codeStyle = {
   fontSize: '13px',
   color: '#476582',
 }
-const checkCalendarUpdatePrompt = () => {
+// 版本信息行（前端/后端日历库版本，确认后写入数据库留档）
+const calendarVersionRow = (label, pkgName, version, updatedAt, accent) =>
+  h('div', { class: 'calendar-ver-row' }, [
+    h('span', { class: 'calendar-ver-dot', style: { background: accent } }),
+    h('span', { class: 'calendar-ver-label', style: { color: accent } }, label),
+    h('span', { class: 'calendar-ver-pkg' }, pkgName),
+    h('span', { class: 'calendar-ver-date' }, updatedAt || '待更新'),
+    h('span', { class: 'calendar-ver-value' }, version ? `v${version}` : '未获取'),
+  ])
+
+const checkCalendarUpdatePrompt = async () => {
   const now = new Date()
   // 12月（getMonth() 返回 11）
   if (now.getMonth() !== 11) return
-  // 只提示一次
+  // 同一会话只检查一次
   if (sessionStorage.getItem('calendar_update_prompted')) return
 
   const userType = sessionStorage.getItem('userType')
   if (userType !== 'admin') return
 
-  const nextYear = now.getFullYear() + 1
+  const operator = sessionStorage.getItem('user') || ''
+  if (!operator) return
+
+  // 12 月提醒的是“下一年”的节假日数据，版本记录与选择记录都按下一年归档：
+  // 如 2026 年 12 月提醒更新 2027 年节假日数据，记录 year=2027
+  const targetYear = now.getFullYear() + 1
+
+  // 登录自动校验：把版本写入年度版本表（该年份已有版本信息则跳过写入），
+  // 同时返回本人对该年度提醒的历史选择
+  let status = null
+  try {
+    const res = await syncCalendarVersion({
+      year: targetYear,
+      frontendVersion: LUNAR_JS_VERSION,
+      operator,
+    })
+    if (res && res.code === 200) status = res.data
+    else console.warn('[节假日数据] 版本自动校验失败：', (res && res.message) || res)
+  } catch (e) {
+    console.warn('[节假日数据] 版本自动校验失败，按未提醒处理：', e.message)
+  }
+
+  // 本人已选择“不再提醒” -> 本年度不再弹框
+  if (status?.prompt?.choice === 'never') {
+    sessionStorage.setItem('calendar_update_prompted', 'true')
+    console.log(`[节假日数据] ${operator} 已选择不再提醒（${targetYear} 年数据），本年度跳过弹框`)
+    return
+  }
+
+  // 年度版本信息（登录时已写入或已存在）
+  const record = status?.record || {}
+  const frontendVersion = record.frontendVersion || LUNAR_JS_VERSION
+  const backendVersion = record.backendVersion || status?.current?.backendVersion || ''
+  const frontendUpdatedAt = record.frontendUpdatedAt || ''
+  const backendUpdatedAt = record.backendUpdatedAt || ''
+  const recorder = record.operator || ''
+
+  // 记录弹框选择：know=知道了（下次登录继续提醒）/ never=不再提醒（本年度不再弹）
+  const saveChoice = async (choice, tip) => {
+    try {
+      const res = await saveCalendarPromptChoice({ year: targetYear, operator, choice })
+      if (res && res.code === 200) {
+        ElMessage.success(tip)
+      } else {
+        ElMessage.warning((res && res.message) || '选择保存失败，请稍后重试')
+      }
+    } catch (e) {
+      ElMessage.warning('选择保存失败，请稍后重试')
+      console.warn('[节假日数据] 弹框选择保存失败：', e.message)
+    }
+  }
+
   sessionStorage.setItem('calendar_update_prompted', 'true')
 
   ElMessageBox.alert(
     h('div', { style: 'line-height:1.8;color:#606266;font-size:14px' }, [
       h('p', { style: 'margin:0 0 14px 0;font-weight:600;font-size:15px' }, [
         '以下 ', h('strong', { style: 'color:#e6a23c' }, '3项'),
-        ' 节假日数据更新请在 ', h('strong', { style: 'color:#e6a23c' }, `${nextYear}年`),
+        ' 节假日数据更新请在 ', h('strong', { style: 'color:#e6a23c' }, `${targetYear}年`),
         ' 前完成：'
       ]),
       // 第1项：lunar-javascript
@@ -539,20 +602,40 @@ const checkCalendarUpdatePrompt = () => {
           'chinese_calendar 不可用时的降级数据（_KNOWN_HOLIDAYS 和 _KNOWN_WORKDAYS 字典）'
         ),
         h('div', { style: 'display:flex;align-items:center;gap:10px;margin-left:12px' }, [
-          h('code', { style: 'flex:1;padding:8px 12px;background:#1e2a3a;color:#a8c8e8;border-radius:6px;font-family:Consolas,monospace;font-size:13px;user-select:all;cursor:text;letter-spacing:0.3px;white-space:normal;word-break:break-all' },
-            '手动更新 generate_schedule.py 第41行和第62行'
+          h('code', { style: 'flex:1;padding:8px 12px;background:#1e2a3a;color:#a8c8e8;border-radius:6px;font-family:Consolas,monospace;font-size:13px;user-select:all;cursor:text;letter-spacing:0.3px;white-space:normal' },
+            '手动更新 generate_schedule.py 中的 _KNOWN_HOLIDAYS、_KNOWN_WORKDAYS'
           ),
+        ]),
+      ]),
+      // 年度版本记录（登录时自动校验写入，一年只写一次）
+      h('div', { class: 'calendar-ver-panel' }, [
+        h('div', { class: 'calendar-ver-title' }, `${targetYear} 年版本记录${recorder ? `（记录人：${recorder}）` : ''}`),
+        h('div', { class: 'calendar-ver-list' }, [
+          calendarVersionRow('前端', 'lunar-javascript', frontendVersion, frontendUpdatedAt, '#e6a23c'),
+          calendarVersionRow('后端', 'chinese_calendar', backendVersion, backendUpdatedAt, '#409eff'),
         ]),
       ]),
     ]),
     '节假日数据年度更新提醒',
     {
       confirmButtonText: '知道了',
+      cancelButtonText: '不再提醒',
+      showCancelButton: true,
       type: 'warning',
-      customClass: 'custom-message-box',
-      showClose: true,
-      closeOnClickModal: true,
-      width: '520px',
+      customClass: 'custom-message-box calendar-version-box',
+      // 去掉右上角关闭按钮；同时禁用遮罩/ESC 关闭
+      showClose: false,
+      closeOnClickModal: false,
+      closeOnPressEscape: false,
+      // 宽度由 CSS 控制（.calendar-version-box），ElMessageBox 不支持 width 选项
+      // 记录选择：知道了 -> 下次登录继续提醒；不再提醒 -> 本年度不再弹框
+      callback: (action) => {
+        if (action === 'cancel') {
+          saveChoice('never', `已设置本年度（${targetYear} 年数据）不再提醒`)
+        } else if (action === 'confirm') {
+          saveChoice('know', '已记录，下次登录仍会提醒')
+        }
+      },
     }
   )
 }
@@ -825,6 +908,114 @@ body {
 }
 .custom-message-box .el-message-box__status {
   display: none !important;
+}
+
+/* ===== 节假日数据年度更新提醒（宽度为当前弹框的 1.5 倍：420px → 630px） ===== */
+/* 注：Element Plus 的 .el-message-box 带 max-width:var(--el-messagebox-width)（默认 420px），
+   且 ElMessageBox 不支持 width 选项，因此必须同时覆盖 max-width 与 CSS 变量，否则宽度会被截断 */
+.custom-message-box.calendar-version-box {
+  --el-messagebox-width: 630px;
+  width: 630px !important;
+  max-width: 630px !important;
+  /* 垂直居中于可视区：全局 .custom-message-box 的 margin-top:-10% 会把弹框往上顶出视口，
+     带上浏览器顶部栏或分辨率较低时头部会被裁掉，这里取消上移 */
+  margin-top: 0 !important;
+  margin-bottom: 0 !important;
+  /* 用 inline-flex + vertical-align:middle 保留 Element Plus 的垂直居中，同时限制总高度 */
+  display: inline-flex;
+  flex-direction: column;
+  vertical-align: middle;
+  /* 视口 - 浮层上下 padding(32) - 安全余量，确保浮层内容永远不溢出 */
+  max-height: calc(100vh - 64px);
+}
+/* 本弹框打开期间禁止浮层自身滚动：Element Plus 的浮层是 overflow:auto，
+   子元素哪怕溢出 1px 也会在窗口右侧冒出一条“页面滚动条” */
+body.calendar-prompt-open .el-overlay-message-box {
+  overflow: hidden !important;
+}
+/* 内容过高时只让内容区滚动，标题与按钮始终可见 */
+.custom-message-box.calendar-version-box .el-message-box__header,
+.custom-message-box.calendar-version-box .el-message-box__btns {
+  flex: 0 0 auto;
+}
+.custom-message-box.calendar-version-box .el-message-box__content {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.custom-message-box.calendar-version-box .el-message-box__content::-webkit-scrollbar {
+  width: 6px;
+}
+.custom-message-box.calendar-version-box .el-message-box__content::-webkit-scrollbar-thumb {
+  background: #dcdfe6;
+  border-radius: 3px;
+}
+.custom-message-box.calendar-version-box .el-message-box__content::-webkit-scrollbar-thumb:hover {
+  background: #c0c4cc;
+}
+/* 版本信息面板 */
+.calendar-ver-panel {
+  margin-top: 14px;
+  padding: 10px 14px;
+  background: #f5f7fa;
+  border: 1px solid #ebeef5;
+  border-radius: 8px;
+}
+.calendar-ver-title {
+  margin-bottom: 4px;
+  color: #909399;
+  font-size: 12px;
+  letter-spacing: 0.2px;
+}
+.calendar-ver-list {
+  display: flex;
+  flex-direction: column;
+}
+.calendar-ver-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 0;
+}
+.calendar-ver-row + .calendar-ver-row {
+  border-top: 1px dashed #e4e7ed;
+}
+.calendar-ver-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+.calendar-ver-label {
+  min-width: 28px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.calendar-ver-pkg {
+  overflow: hidden;
+  color: #a8abb2;
+  font-family: Consolas, Monaco, monospace;
+  font-size: 12px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.calendar-ver-date {
+  margin-left: auto;
+  color: #a8abb2;
+  font-family: Consolas, Monaco, monospace;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.calendar-ver-value {
+  padding: 1px 10px;
+  background: #ffffff;
+  border: 1px solid #e4e7ed;
+  border-radius: 4px;
+  color: #303133;
+  font-family: Consolas, Monaco, monospace;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.3px;
 }
 
 /* 自定义待办通知样式 */
