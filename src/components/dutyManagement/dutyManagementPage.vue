@@ -2164,7 +2164,7 @@ onMounted(async () => {
     <!-- 日历弹窗 -->
     <el-dialog v-model="workdayModalVisible" title="日历" width="500px" center :close-on-click-modal="false">
       <p class="workday-tip">
-        系统自动识别工作日、休息日和法定节假日（含调休）。节假日数据基于 lunar-javascript 库内置的国务院放假安排，当前版本数据截止至2026年12月，2027年及之后年份需等国务院公布安排后更新库版本方可支持。颜色标记说明：
+        系统自动识别工作日、休息日和法定节假日（含调休）。节假日数据基于 lunar-javascript 库内置的国务院放假安排，当前版本数据截止至2027年12月，2028年及之后年份需等国务院公布安排后更新库版本方可支持。颜色标记说明：
         <span class="workday-badge badge-workday">工作日</span>
         <span class="workday-badge badge-rest">休息日</span>
         <span class="workday-badge badge-holiday">法定假日</span>

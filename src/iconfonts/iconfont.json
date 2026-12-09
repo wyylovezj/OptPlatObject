@@ -6,6 +6,13 @@
   "description": "",
   "glyphs": [
     {
+      "icon_id": "40050899",
+      "name": "ITSM",
+      "font_class": "ITSM",
+      "unicode": "e816",
+      "unicode_decimal": 59414
+    },
+    {
       "icon_id": "39584150",
       "name": "在线文档",
       "font_class": "zaixianwendang",
