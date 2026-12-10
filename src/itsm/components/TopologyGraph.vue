@@ -239,8 +239,12 @@ const layout = computed(() => {
   const isNodeFocused = (node) => {
     if (!hasSelection) return false
     if (node.kind === 'terminal') return selectionKeys.has(terminalEdgeType(node))
-    return selectionKeys.has(`app|${node.system}|${centerSystem.value}`)
-      || selectionKeys.has(`app|${centerSystem.value}|${node.system}`)
+    // 同一系统可能同时出现在左右两列：按节点所在列匹配对应方向的路线键，
+    // 否则选中出向路线时，左侧同名入向卡片也会被误点亮
+    const center = centerSystem.value
+    return node.side === 'out'
+      ? selectionKeys.has(`app|${center}|${node.system}`)
+      : selectionKeys.has(`app|${node.system}|${center}`)
   }
   const withFocus = (node) => {
     const focused = isNodeFocused(node)
@@ -367,11 +371,16 @@ const layout = computed(() => {
     const seenPeers = new Set()
     selection.forEach((edge) => {
       if (edge.type === 'app') {
-        const peerSystem = edge.from === centerSystem.value ? edge.to : edge.from
-        const peerNode = leftNodes.find((node) => node.system === peerSystem)
-          || rightNodes.find((node) => node.system === peerSystem)
-        if (peerNode && !seenPeers.has(peerNode.system)) {
-          seenPeers.add(peerNode.system)
+        // 按方向定位对端卡片：from=中心 → 出向（右列）；to=中心 → 入向（左列）
+        const isOutbound = edge.from === centerSystem.value
+        const peerSystem = isOutbound ? edge.to : edge.from
+        const peerNode = isOutbound
+          ? rightNodes.find((node) => node.system === peerSystem)
+          : leftNodes.find((node) => node.system === peerSystem)
+        // 同一系统可能左右各有一张卡片，镂空时按“侧别+系统名”去重
+        const peerKey = peerNode ? `${peerNode.side}|${peerNode.system}` : ''
+        if (peerNode && !seenPeers.has(peerKey)) {
+          seenPeers.add(peerKey)
           nodeRects.push({
             x: peerNode.x - 1,
             y: peerNode.y - 1,
