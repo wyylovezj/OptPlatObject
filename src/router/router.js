@@ -14,6 +14,7 @@ import { useAuthStore } from '@/stores/authInfoStore.js'
 import { generateUUIDModern,isSsoLogin } from '@/utils/publicData.js'
 import { createRouter, createWebHistory } from 'vue-router'
 import ToolsPage from '@/components/toolsManage/ToolsPage.vue'
+import RemoteEmailPage from '@/components/toolsManage/RemoteEmailPage.vue'
 import { usePermissionStore } from '@/stores/permissionStore.js'
 import HomePage from '@/components/homePage/HomePage.vue'
 import DutyManagementPage from '@/components/dutyManagement/dutyManagementPage.vue'
@@ -172,6 +173,25 @@ const router = createRouter({
             title: '工具库',
             breadcrumb: '工具库',
             permission: 'tool:view',
+          },
+        },
+        /**
+         * 远程邮件页面路由
+         * @path remoteEmail
+         * @name RemoteEmail
+         * @requiresAuth true - 需要认证
+         * @title 远程邮件
+         * @breadcrumb 远程邮件
+         */
+        {
+          path: 'remoteEmail',
+          name: 'RemoteEmail',
+          component: RemoteEmailPage,
+          meta: {
+            requiresAuth: true,
+            title: '远程邮件',
+            breadcrumb: '远程邮件',
+            permission: 'tool:remoteEmail',
           },
         },
       ],
