@@ -7,7 +7,7 @@
  * @lastModifiedBy： 魏阳阳
  * @lastModifiedTime： 2026-12-14 10:00:00
  */
-import { ref, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { getRemoteEmailList, sendRemoteEmail } from '@/api/remoteEmailApi'
 import { useAuthStore } from '@/stores/authInfoStore.js'
@@ -32,6 +32,8 @@ const QUERY_DEBOUNCE_MS = 300
 const emailStatus = ref(EMAIL_UNSENT)
 // 日期筛选条件（YYYY-MM-DD，空串表示不限日期）
 const recordDate = ref('')
+// 当前是否为「已补发」视图（决定末列表头为发送时间还是操作）
+const isSentView = computed(() => emailStatus.value === EMAIL_SENT)
 // 表格数据与分页信息（由后端分页返回）
 const tableData = ref([])
 const total = ref(0)
@@ -305,10 +307,13 @@ onBeforeUnmount(() => {
             </template>
           </el-table-column>
 
-          <el-table-column label="操作" width="130" align="center">
+          <!-- 末列固定宽 170（两种视图一致），避免切换邮件状态时列宽变化引起跳动 -->
+          <el-table-column :label="isSentView ? '发送时间' : '操作'" width="170" align="center">
             <template #default="{ row }">
+              <!-- 已补发：展示记录修改时间（即点击发送邮件时的发送时间） -->
+              <span v-if="row.email === EMAIL_SENT" class="send-time">{{ row.updated_at || '-' }}</span>
               <el-button
-                v-if="row.email === EMAIL_UNSENT"
+                v-else
                 class="send-btn"
                 :loading="sendingId === row.id"
                 :disabled="sendingId !== null"
@@ -528,6 +533,13 @@ onBeforeUnmount(() => {
   min-height: 0;
   display: flex;
   flex-direction: column;
+}
+
+/* 发送时间（已补发记录的 updated_at，即点击发送邮件时的时间） */
+.send-time {
+  font-size: 12px;
+  color: #606266;
+  font-variant-numeric: tabular-nums;
 }
 
 /* 发送邮件按钮：与页面主色一致的蓝紫渐变（22px 高，与标签同高，避免行高跳动） */
