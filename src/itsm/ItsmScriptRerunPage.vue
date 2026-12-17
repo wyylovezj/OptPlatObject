@@ -1,22 +1,13 @@
 <script setup>
 /**
  * @author: 魏阳阳
- * @desc: 脚本执行控制台模态框（ITSM 脚本任务查询与单条/批量重新执行）
+ * @desc: ITSM 脚本重跑页面（脚本任务查询与单条/批量重新执行）
  * @date: 2026-12-16
  */
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { CopyDocument, Refresh, VideoPlay } from '@element-plus/icons-vue'
 import ItsmEmptyState from '@/itsm/components/ItsmEmptyState.vue'
-import { execItsmScript, getItsmScriptList, getItsmScriptNames } from '@/api/itsmScriptApi.js'
-
-const props = defineProps({
-  modelValue: {
-    type: Boolean,
-    required: true,
-  },
-})
-
-const emit = defineEmits(['update:modelValue', 'close'])
+import { execItsmScript, getItsmScriptList, getItsmScriptNames } from './api/itsmScriptApi.js'
 
 // 执行结果可选项（成功 / 失败 / 全部），默认全部，筛选在前端完成
 const STATUS_OPTIONS = [
@@ -116,6 +107,20 @@ function reExecClass(value) {
   if (flag === 'executing') return 'is-executing'
   if (flag === 'no') return 'is-no'
   return 'is-no'
+}
+
+// 执行耗时：后端返回纯数字字符串，前端展示时追加单位 s（已带单位则不重复追加）
+function formatDuration(value) {
+  const text = String(value ?? '').trim()
+  if (!text || text === '-') return '-'
+  return /s$/i.test(text) ? text : `${text}s`
+}
+
+// 版本号：后端返回不带 v 前缀，前端展示时追加 v（已带前缀则不重复追加）
+function formatVersion(value) {
+  const text = String(value ?? '').trim()
+  if (!text || text === '-') return '-'
+  return /^v/i.test(text) ? text : `v${text}`
 }
 
 // 不可再次执行的任务（重新执行=是 / 执行中）：不允许勾选，也不允许单行执行
@@ -238,6 +243,10 @@ watch([currentPage, pageSize, filteredTasks], () => {
 })
 
 onBeforeUnmount(() => {
+  // 页面卸载时作废未完成的请求（并中断在途请求），释放滚动监听与提示定时器
+  requestSeq += 1
+  abortTasksRequest()
+  loading.value = false
   unbindTableScroll()
   if (copyTipTimer) clearTimeout(copyTipTimer)
   if (topToastTimer) clearTimeout(topToastTimer)
@@ -408,15 +417,30 @@ watch(filteredTasks, () => {
 
 // ==================== 接口请求 ====================
 let requestSeq = 0
+// 当前任务列表查询的 AbortController：用于取消长达几分钟的请求
+let tasksAbortController = null
+
+function isCanceledError(error) {
+  return error?.code === 'ERR_CANCELED' || error?.name === 'CanceledError' || error?.name === 'AbortError'
+}
+
+function abortTasksRequest() {
+  if (tasksAbortController) {
+    tasksAbortController.abort()
+    tasksAbortController = null
+  }
+}
 
 // 组装查询条件：初始化时不传脚本名（由后端返回默认脚本 current_script）
 function buildQueryParams({ withScript = true } = {}) {
   const params = {}
   if (withScript && scriptName.value) params.script_name = scriptName.value
-  if (Array.isArray(dateRange.value) && dateRange.value.length === 2) {
-    params.start_time = dateRange.value[0]
-    params.end_time = dateRange.value[1]
+  // 执行时间不允许为空：异常为空时兜底使用近 1 小时
+  if (!Array.isArray(dateRange.value) || dateRange.value.length !== 2 || !dateRange.value[0] || !dateRange.value[1]) {
+    dateRange.value = recentHourRange()
   }
+  params.start_time = dateRange.value[0]
+  params.end_time = dateRange.value[1]
   return params
 }
 
@@ -430,9 +454,15 @@ function applyResponse(response) {
 
 async function loadScriptTasks({ initial = false } = {}) {
   const seq = ++requestSeq
+  // 取消上一次未完成的查询，避免长请求堆积
+  abortTasksRequest()
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+  tasksAbortController = controller
   loading.value = true
   try {
-    const response = await getItsmScriptList(buildQueryParams({ withScript: !initial }))
+    const response = await getItsmScriptList(buildQueryParams({ withScript: !initial }), {
+      signal: controller?.signal,
+    })
     if (seq !== requestSeq) return
     if (!response || response.status !== 'success') {
       throw new Error(response?.message || '查询失败')
@@ -444,10 +474,24 @@ async function loadScriptTasks({ initial = false } = {}) {
     bindTableScroll()
   } catch (error) {
     if (seq !== requestSeq) return
+    // 主动取消不当作失败处理
+    if (isCanceledError(error)) return
     showTopToast('脚本任务加载失败：' + (error.message || '未知错误'), 'error', 2600)
   } finally {
-    if (seq === requestSeq) loading.value = false
+    if (seq === requestSeq) {
+      loading.value = false
+      if (tasksAbortController === controller) tasksAbortController = null
+    }
   }
+}
+
+// 取消当前任务列表查询（长请求可随时中断）
+function handleCancelQuery() {
+  if (!loading.value) return
+  requestSeq += 1
+  abortTasksRequest()
+  loading.value = false
+  showTopToast('已取消查询', 'warning', 1600)
 }
 
 // 获取脚本名称清单（轻量接口）：初始化与下拉展开时调用
@@ -476,6 +520,15 @@ async function loadScriptNames(scriptNameParam = '') {
 async function handleScriptsVisible(visible) {
   if (!visible || scriptsLoading.value) return
   await loadScriptNames(scriptName.value)
+}
+
+// 执行时间变化：不允许为空，清除后自动回填近 1 小时并重新查询
+function handleDateRangeChange(value) {
+  const valid = Array.isArray(value) && value.length === 2 && value[0] && value[1]
+  if (!valid) {
+    dateRange.value = recentHourRange()
+  }
+  handleRefresh()
 }
 
 // 刷新按钮：按搜索栏条件（脚本名称 + 日期范围）请求接口
@@ -524,7 +577,8 @@ async function runExec(tasks) {
 
 // 批量执行：按选中集合生成 [{ task_id, args }]（含未渲染但已全选的任务），点击先弹确认框
 function handleBatchExec() {
-  if (batchExecuting.value) return
+  // 数据加载中不允许触发批量执行
+  if (batchExecuting.value || loading.value) return
   const ids = Array.from(selectedIds.value).filter(Boolean)
   if (!ids.length) {
     showTopToast('请先在表格中勾选需要执行的任务', 'warning')
@@ -606,7 +660,7 @@ function cancelConfirmExec() {
   confirmDialog.value = { ...confirmDialog.value, visible: false }
 }
 
-// ==================== 模态框打开 / 关闭 ====================
+// ==================== 页面初始化 ====================
 function resetState() {
   scriptName.value = ''
   loadedScriptName.value = ''
@@ -626,7 +680,7 @@ function resetState() {
 
 async function handleOpen() {
   resetState()
-  // 模态框内容渲染后绑定表格滚动监听（懒加载追加渲染）
+  // 页面内容渲染后绑定表格滚动监听（懒加载追加渲染）
   bindTableScroll()
   // 初始化时同时调用：获取脚本名称接口 + 获取任务列表接口
   const [namesData] = await Promise.all([
@@ -639,42 +693,14 @@ async function handleOpen() {
   }
 }
 
-watch(
-  () => props.modelValue,
-  (visible) => {
-    if (visible) handleOpen()
-  },
-  { immediate: true },
-)
-
-function handleClose() {
-  // 关闭时作废未完成的请求，避免响应回来后回填到下一次打开的面板
-  requestSeq += 1
-  loading.value = false
-  unbindTableScroll()
-  renderedCount.value = LAZY_STEP
-  copyTip.value = { ...copyTip.value, visible: false }
-  topToast.value = { ...topToast.value, visible: false }
-  argsDialog.value = { ...argsDialog.value, visible: false }
-  confirmDialog.value = { ...confirmDialog.value, visible: false }
-  emit('update:modelValue', false)
-  emit('close')
-}
+// 页面进入即加载脚本名称与任务列表
+handleOpen()
 </script>
 
 <template>
-  <el-dialog
-    :model-value="modelValue"
-    class="script-exec-dialog"
-    width="1560px"
-    top="6%"
-    append-to-body
-    destroy-on-close
-    :close-on-click-modal="false"
-    style="user-select: none"
-    @close="handleClose"
-  >
-    <template #header>
+  <div class="itsm-script-rerun-page">
+    <!-- 页面头部 -->
+    <div class="script-exec-page-header">
       <div class="script-exec-header">
         <div class="script-exec-header-icon">
           <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -684,11 +710,11 @@ function handleClose() {
           </svg>
         </div>
         <div class="script-exec-header-text">
-          <span class="script-exec-title">脚本执行</span>
+          <span class="script-exec-title">脚本重跑</span>
           <span class="script-exec-subtitle">按脚本与时间范围查看执行任务，支持单条与批量重新执行</span>
         </div>
       </div>
-    </template>
+    </div>
 
     <div class="script-exec-body">
       <!-- 搜索栏 -->
@@ -700,9 +726,11 @@ function handleClose() {
             class="filter-select script-select"
             placeholder="请选择脚本"
             :loading="scriptsLoading"
+            :disabled="loading"
             popper-class="script-exec-dropdown"
             no-data-text="暂无脚本"
             @visible-change="handleScriptsVisible"
+            @change="handleRefresh"
           >
             <el-option v-for="name in scriptsList" :key="name" :label="name" :value="name" />
           </el-select>
@@ -710,14 +738,14 @@ function handleClose() {
 
         <div class="filter-item">
           <span class="filter-label">执行结果</span>
-          <el-select v-model="execResultFilter" class="filter-select" popper-class="script-exec-dropdown">
+          <el-select v-model="execResultFilter" class="filter-select" :disabled="loading" popper-class="script-exec-dropdown">
             <el-option v-for="item in STATUS_OPTIONS" :key="item.value" :label="item.label" :value="item.value" />
           </el-select>
         </div>
 
         <div class="filter-item">
           <span class="filter-label">重新执行</span>
-          <el-select v-model="reExecFilter" class="filter-select reexec-select" popper-class="script-exec-dropdown">
+          <el-select v-model="reExecFilter" class="filter-select reexec-select" :disabled="loading" popper-class="script-exec-dropdown">
             <el-option v-for="item in RE_EXEC_OPTIONS" :key="item.value" :label="item.label" :value="item.value" />
           </el-select>
         </div>
@@ -728,6 +756,7 @@ function handleClose() {
             v-model="dateRange"
             class="filter-date"
             type="datetimerange"
+            :disabled="loading"
             popper-class="script-exec-dropdown"
             start-placeholder="开始时间"
             end-placeholder="结束时间"
@@ -736,6 +765,7 @@ function handleClose() {
             :default-time="datePickerDefaultTime"
             unlink-panels
             clearable
+            @change="handleDateRangeChange"
           />
         </div>
 
@@ -755,7 +785,14 @@ function handleClose() {
 
         <!-- 批量执行保持在最右侧 -->
         <div class="filter-actions">
-          <el-button class="gradient-btn" type="primary" :icon="VideoPlay" :loading="batchExecuting" @click="handleBatchExec">
+          <el-button
+            class="gradient-btn"
+            type="primary"
+            :icon="VideoPlay"
+            :loading="batchExecuting"
+            :disabled="loading"
+            @click="handleBatchExec"
+          >
             批量执行
           </el-button>
         </div>
@@ -767,7 +804,7 @@ function handleClose() {
           ref="tableRef"
           :data="visibleTasks"
           row-key="task_id"
-          height="460"
+          height="100%"
           border
           class="script-exec-table"
           :row-class-name="tableRowClassName"
@@ -853,10 +890,10 @@ function handleClose() {
             <template #default="{ row }">
               <span
                 class="time-text cell-ellipsis"
-                @mouseenter="showCellTip($event, row.task_duration)"
+                @mouseenter="showCellTip($event, formatDuration(row.task_duration))"
                 @mousemove="moveCopyTip"
                 @mouseleave="hideCopyTip"
-              >{{ row.task_duration || '-' }}</span>
+              >{{ formatDuration(row.task_duration) }}</span>
             </template>
           </el-table-column>
 
@@ -864,10 +901,10 @@ function handleClose() {
             <template #default="{ row }">
               <span
                 class="mono cell-ellipsis"
-                @mouseenter="showCellTip($event, row.script_version)"
+                @mouseenter="showCellTip($event, formatVersion(row.script_version))"
                 @mousemove="moveCopyTip"
                 @mouseleave="hideCopyTip"
-              >{{ row.script_version || '-' }}</span>
+              >{{ formatVersion(row.script_version) }}</span>
             </template>
           </el-table-column>
 
@@ -942,30 +979,30 @@ function handleClose() {
               <span>任务加载中</span>
               <span class="loader-dots"><i></i><i></i><i></i></span>
             </div>
+            <button type="button" class="script-exec-cancel-btn" @click="handleCancelQuery">取消查询</button>
           </div>
         </transition>
-      </div>
 
-      <!-- 分页 -->
-      <div class="script-exec-pagination">
-        <span class="pagination-tip">
-          已选 <strong>{{ selectedCount }}</strong> 条，共 <strong>{{ filteredTasks.length }}</strong> 条
-          <template v-if="hasMoreTasks">
-            ，当前页已渲染 <strong>{{ visibleTasks.length }}</strong>/<strong>{{ pagedTasks.length }}</strong> 条（向下滚动继续加载）
-          </template>
-        </span>
-        <el-pagination
-          v-model:current-page="currentPage"
-          v-model:page-size="pageSize"
-          :page-sizes="PAGE_SIZES"
-          :total="filteredTasks.length"
-          background
-          size="small"
-          layout="total, sizes, prev, pager, next, jumper"
-        />
+        <!-- 分页：纳入表格卡片内 -->
+        <div class="script-exec-pagination">
+          <span class="pagination-tip">
+            已选 <strong>{{ selectedCount }}</strong> 条，共 <strong>{{ filteredTasks.length }}</strong> 条
+            <template v-if="hasMoreTasks">
+              ，当前页已渲染 <strong>{{ visibleTasks.length }}</strong>/<strong>{{ pagedTasks.length }}</strong> 条（向下滚动继续加载）
+            </template>
+          </span>
+          <el-pagination
+            v-model:current-page="currentPage"
+            v-model:page-size="pageSize"
+            :page-sizes="PAGE_SIZES"
+            :total="filteredTasks.length"
+            background
+            size="small"
+            layout="total, sizes, prev, pager, next, jumper"
+          />
+        </div>
       </div>
     </div>
-  </el-dialog>
 
   <!-- 执行确认弹窗：批量执行 / 单行执行共用，主题与页面保持一致 -->
   <el-dialog
@@ -1072,9 +1109,48 @@ function handleClose() {
       </div>
     </transition>
   </Teleport>
+  </div>
 </template>
 
 <style scoped>
+/* ==================== 页面容器：撑满主内容区，蓝紫主题（Element Plus 组件同步生效） ==================== */
+.itsm-script-rerun-page {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  gap: 12px;
+  box-sizing: border-box;
+  overflow: hidden;
+  user-select: none;
+  --el-color-primary: #5b7fff;
+  --el-color-primary-light-3: #8aa4ff;
+  --el-color-primary-light-5: #b0c2ff;
+  --el-color-primary-light-7: #d3ddff;
+  --el-color-primary-light-8: #e4eaff;
+  --el-color-primary-light-9: #f2f5ff;
+  --el-color-primary-dark-2: #4a6ee0;
+  /* 表格主题：与 ITSM 明细表一致 */
+  --el-table-header-bg-color: #e6ecfa;
+  --el-table-header-text-color: #303133;
+  --el-table-text-color: #606266;
+  --el-table-border-color: #e7ecf5;
+  --el-table-row-hover-bg-color: #f5f8ff;
+  --el-table-current-row-bg-color: #f2f5ff;
+  --el-table-bg-color: #ffffff;
+  --el-table-tr-bg-color: #ffffff;
+}
+
+/* 页面头部卡片：与 ITSM 页面头部一致的白色圆角卡片 */
+.script-exec-page-header {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  background: #fff;
+  border-radius: 12px;
+  padding: 14px 20px;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.06);
+}
+
 .script-exec-header {
   display: flex;
   align-items: center;
@@ -1114,6 +1190,8 @@ function handleClose() {
 }
 
 .script-exec-body {
+  flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -1121,6 +1199,7 @@ function handleClose() {
 
 /* ==================== 搜索栏：与 ITSM 拓扑筛选栏同一主题 ==================== */
 .script-exec-filter-bar {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -1231,6 +1310,32 @@ function handleClose() {
   color: #909399;
 }
 
+/* 数据加载中：搜索栏控件禁用态视觉（置灰，不可修改选项） */
+.script-exec-filter-bar :deep(.el-select__wrapper.is-disabled) {
+  background: #f5f7fa;
+  box-shadow: 0 0 0 1px #e4e7ed inset !important;
+  color: #a8abb2;
+  cursor: not-allowed;
+}
+
+.script-exec-filter-bar :deep(.el-select__wrapper.is-disabled .el-select__selected-item),
+.script-exec-filter-bar :deep(.el-select__wrapper.is-disabled .el-select__placeholder) {
+  color: #a8abb2;
+  cursor: not-allowed;
+}
+
+.script-exec-filter-bar :deep(.el-date-editor.el-input__wrapper.is-disabled) {
+  background: #f5f7fa;
+  box-shadow: 0 0 0 1px #e4e7ed inset;
+  cursor: not-allowed;
+}
+
+.script-exec-filter-bar :deep(.el-date-editor.is-disabled .el-range-input),
+.script-exec-filter-bar :deep(.el-date-editor.is-disabled .el-range-separator) {
+  color: #a8abb2;
+  cursor: not-allowed;
+}
+
 /* 蓝紫渐变主按钮：与 ITSM 导出按钮 / 分段开关选中块一致 */
 .gradient-btn.el-button {
   height: 32px;
@@ -1266,6 +1371,10 @@ function handleClose() {
 /* ==================== 表格卡片 ==================== */
 .script-exec-table-wrap {
   position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
   background: #fff;
   border-radius: 12px;
   border: 1px solid #e4e7ed;
@@ -1345,6 +1454,30 @@ function handleClose() {
   letter-spacing: 0.5px;
 }
 
+/* 取消查询按钮：蓝紫主题渐变，末尾加一点橙色渐变与普通主按钮区分 */
+.script-exec-cancel-btn {
+  height: 30px;
+  padding: 0 18px;
+  border: none;
+  border-radius: 8px;
+  background: linear-gradient(135deg, #5b7fff 0%, #764ba2 55%, #ff9f43 100%);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 30px;
+  cursor: pointer;
+  box-shadow: 0 2px 6px rgba(255, 159, 67, 0.26);
+  transition: background 0.2s ease, box-shadow 0.2s ease;
+}
+
+.script-exec-cancel-btn:hover,
+.script-exec-cancel-btn:focus {
+  background: linear-gradient(135deg, #6b8aff 0%, #8558b2 55%, #ffb366 100%);
+  color: #fff;
+  box-shadow: 0 4px 12px rgba(255, 159, 67, 0.4);
+  outline: none;
+}
+
 .loader-dots {
   display: inline-flex;
   align-items: flex-end;
@@ -1412,6 +1545,8 @@ function handleClose() {
 }
 
 .script-exec-table {
+  flex: 1;
+  min-height: 0;
   width: 100%;
   font-size: 12px;
 }
@@ -1870,14 +2005,17 @@ function handleClose() {
   white-space: pre;
 }
 
-/* ==================== 分页 ==================== */
+/* ==================== 分页（位于表格卡片底部） ==================== */
 .script-exec-pagination {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px 12px;
-  padding: 0 4px;
+  padding: 8px 14px;
+  border-top: 1px solid #eef1f6;
+  background: #fff;
 }
 
 .pagination-tip {
@@ -1896,61 +2034,9 @@ function handleClose() {
 }
 </style>
 
-<!-- 模态框挂到 body、下拉面板也挂到 body：用唯一类名限定作用域 -->
+<!-- 弹窗挂到 body、下拉面板也挂到 body：用唯一类名限定作用域 -->
 <style>
-.script-exec-dialog {
-  /* 蓝紫主题（与 ITSM 网络拓扑页面一致） */
-  --el-color-primary: #5b7fff;
-  --el-color-primary-light-3: #8aa4ff;
-  --el-color-primary-light-5: #b0c2ff;
-  --el-color-primary-light-7: #d3ddff;
-  --el-color-primary-light-8: #e4eaff;
-  --el-color-primary-light-9: #f2f5ff;
-  --el-color-primary-dark-2: #4a6ee0;
-  /* 表格主题：与 ITSM 明细表一致 */
-  --el-table-header-bg-color: #e6ecfa;
-  --el-table-header-text-color: #303133;
-  --el-table-text-color: #606266;
-  --el-table-border-color: #e7ecf5;
-  --el-table-row-hover-bg-color: #f5f8ff;
-  --el-table-current-row-bg-color: #f2f5ff;
-  --el-table-bg-color: #ffffff;
-  --el-table-tr-bg-color: #ffffff;
-  max-width: 96vw;
-  border-radius: 14px;
-  overflow: hidden;
-  padding: 0;
-  box-shadow: 0 18px 48px rgba(15, 23, 42, 0.22);
-}
-
-.script-exec-dialog .el-dialog__header {
-  margin: 0;
-  padding: 14px 20px;
-  border-bottom: 1px solid #f0f2f5;
-  background: #fff;
-}
-
-.script-exec-dialog .el-dialog__headerbtn {
-  top: 14px;
-  right: 16px;
-  width: 32px;
-  height: 32px;
-}
-
-.script-exec-dialog .el-dialog__headerbtn .el-dialog__close {
-  color: #909399;
-}
-
-.script-exec-dialog .el-dialog__headerbtn:hover .el-dialog__close {
-  color: #5b7fff;
-}
-
-.script-exec-dialog .el-dialog__body {
-  padding: 14px 20px 18px;
-  background: #f7f9ff;
-}
-
-/* 执行确认弹窗：沿用脚本执行模态框主题 */
+/* 执行确认弹窗：沿用脚本重跑页面主题 */
 .script-exec-confirm-dialog {
   --el-color-primary: #5b7fff;
   --el-color-primary-light-3: #8aa4ff;
@@ -1975,7 +2061,7 @@ function handleClose() {
   background: #ffffff;
 }
 
-/* 任务参数查看模态框：沿用脚本执行模态框主题 */
+/* 任务参数查看模态框：沿用脚本重跑页面主题 */
 .script-exec-args-dialog {
   --el-color-primary: #5b7fff;
   --el-color-primary-light-3: #8aa4ff;

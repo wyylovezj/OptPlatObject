@@ -32,6 +32,7 @@ import ReportPersonnelPage from '@/components/weekyReportPM/ReportPersonnelPage.
 import WeekManagePage from '@/components/weekyReportPM/WeekManagePage.vue'
 import TodoPage from '@/components/systemManage/TodoPage.vue'
 import ItsmTopologyPage from '@/itsm/ItsmTopologyPage.vue'
+import ItsmScriptRerunPage from '@/itsm/ItsmScriptRerunPage.vue'
 
 
 // 创建路由实例
@@ -562,6 +563,25 @@ const router = createRouter({
             title: '网络拓扑',
             breadcrumb: '网络拓扑',
             permission: 'itsm:topology',
+          },
+        },
+        /**
+         * 脚本重跑页面路由
+         * @path scriptRerun
+         * @name ItsmScriptRerun
+         * @requiresAuth true - 需要认证
+         * @title 脚本重跑
+         * @breadcrumb 脚本重跑
+         */
+        {
+          path: 'scriptRerun',
+          name: 'ItsmScriptRerun',
+          component: ItsmScriptRerunPage,
+          meta: {
+            requiresAuth: true,
+            title: '脚本重跑',
+            breadcrumb: '脚本重跑',
+            permission: 'itsm:scriptRerun',
           },
         },
       ],
