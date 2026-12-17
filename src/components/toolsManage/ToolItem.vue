@@ -26,6 +26,7 @@ import * as XLSX from 'xlsx'
 import { Search, Edit,Key,Timer,Download,Unlock,Message } from '@element-plus/icons-vue'
 import ToolItemModels from './ToolItemModels.vue'
 import LinuxToolModels from './LinuxToolModels.vue'
+import ScriptExecModels from './ScriptExecModels.vue'
 
 // 邮件别名查询相关 ref
 const emailAliasInputFile = ref(null)
@@ -45,6 +46,7 @@ const cardRenderState = ref({
   passwordModify: false, // 主机密码修改卡片渲染状态
   linuxTool: false, // Linux系统工具卡片渲染状态
   onlineDoc: false, // 在线文档卡片渲染状态
+  scriptExec: false, // 脚本执行卡片渲染状态
 })
 
 // 新增：实时统计实际渲染的卡片数量（不依赖任何数据，只统计实际 DOM）
@@ -442,6 +444,7 @@ const dialogVisible = ref({
   passwordModifyHistory: false, // 主机密码修改历史任务模态框可视状态
   linuxToolConsole: false, // Linux系统工具控制台模态框可视状态
   linuxToolHistory: false, // Linux系统工具历史任务模态框可视状态
+  scriptExecConsole: false, // 脚本执行控制台模态框可视状态
 })
 const buttonVisible = ref({
   taskDetails: false,  //脚本下发后任务详情按钮显示状态
@@ -478,6 +481,7 @@ const exportDisabled = ref({
   renameSubmit: false, // 邮件管理界面禁用状态
   passwordModify: false, // 主机密码修改按钮禁用状态
   linuxTool: false, // Linux系统工具按钮禁用状态
+  scriptExec: false, // 脚本执行按钮禁用状态
 })
 // 进度条可视状态
 const percentageVisible = ref({
@@ -3351,6 +3355,39 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </el-card>
+        <!-- 脚本执行卡片 -->
+        <el-card
+          v-if="containsLabel('脚本执行') && permissionStore.hasPermission('tool:scriptExec')"
+          shadow="hover"
+          body-style="background-color: #F5F7FA;height: 100%;box-sizing: border-box;"
+          :ref="(el) => { cardRenderState.scriptExec = !!el; }"
+        >
+          <!-- 卡片主体内容 -->
+          <div class="card-content">
+            <!-- 上部分：2:1 比例 -->
+            <div class="top-section">
+              <!-- 左侧：1:2 比例 -->
+              <div class="left-part">
+                <div class="circle-image">
+                  <!-- 圆形框内显示 SVG 图片（与脚本下发同一图标） -->
+                  <svg class="icon" aria-hidden="true">
+                    <use xlink:href="#icon-Python"></use>
+                  </svg>
+                </div>
+              </div>
+              <!-- 右侧：1:2 比例 -->
+              <div class="right-part">
+                <p>脚本执行</p>
+              </div>
+            </div>
+            <!-- 下部分：按钮 -->
+            <div class="bottom-section">
+              <div style="flex: 1; display: flex; justify-content: flex-end">
+                <el-button type="primary" :disabled="exportDisabled.scriptExec" @click="() => { dialogVisible.scriptExecConsole = true }"> 控制台 </el-button>
+              </div>
+            </div>
+          </div>
+        </el-card>
         <!-- 在线文档卡片 -->
         <el-card
           v-if="containsLabel('在线文档') && permissionStore.hasPermission('tool:onlineDoc')"
@@ -4602,6 +4639,11 @@ onBeforeUnmount(() => {
       v-model="dialogVisible.linuxToolHistory"
       :default-history-mode="true"
       @close="() => { dialogVisible.linuxToolHistory = false }"
+    />
+    <!-- 脚本执行控制台模态框 -->
+    <ScriptExecModels
+      v-model="dialogVisible.scriptExecConsole"
+      @close="() => { dialogVisible.scriptExecConsole = false; exportDisabled.scriptExec = false }"
     />
   </div>
 </template>
