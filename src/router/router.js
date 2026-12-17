@@ -18,6 +18,7 @@ import RemoteEmailPage from '@/components/toolsManage/RemoteEmailPage.vue'
 import { usePermissionStore } from '@/stores/permissionStore.js'
 import HomePage from '@/components/homePage/HomePage.vue'
 import DutyManagementPage from '@/components/dutyManagement/dutyManagementPage.vue'
+import DutyPersonnelPage from '@/components/dutyManagement/DutyPersonnelPage.vue'
 import DutyHandoverPage from '@/components/dutyManagement/dutyHandoverPage.vue'
 import DutyLogPage from '@/components/dutyManagement/dutyLogPage.vue'
 import DailyHandoverPage from '@/components/dutyManagement/DailyHandoverPage.vue'
@@ -359,6 +360,17 @@ const router = createRouter({
             title: '值班管理',
             breadcrumb: '值班管理',
             permission: 'duty:calendar',
+          },
+        },
+        {
+          path: 'dutyPersonnel',
+          name: 'DutyPersonnel',
+          component: DutyPersonnelPage,
+          meta: {
+            requiresAuth: true,
+            title: '值班人员',
+            breadcrumb: '值班人员',
+            permission: 'duty:personnel',
           },
         },
         {

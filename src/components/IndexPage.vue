@@ -35,9 +35,9 @@ const toggleCollapse = debounce(() => {
               </svg>
               <span v-show="!isCollapse" class="logo-text">信维通</span>
             </div>
-            <div class="side-menu">
+            <el-scrollbar class="side-menu">
               <SideBar></SideBar>
-            </div>
+            </el-scrollbar>
           </div>
         </el-aside>
         <!-- 侧边栏结束 -->
@@ -169,8 +169,15 @@ const toggleCollapse = debounce(() => {
   right: 0;
   width: 100%;
   height: calc(100% - 50px);
-  overflow-y: auto;
-  overflow-x: hidden;
+  /* 使用 el-scrollbar 悬浮滚动条：样式统一且出现/消失不挤压菜单宽度 */
+  --el-scrollbar-bg-color: #ffffff;
+}
+.side-menu :deep(.el-scrollbar__thumb) {
+  opacity: 0.25;
+  background-color: rgba(255, 255, 255, 0.75);
+}
+.side-menu :deep(.el-scrollbar__thumb:hover) {
+  opacity: 0.45;
 }
 
 .header-bar {
