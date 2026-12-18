@@ -2061,18 +2061,16 @@ onUnmounted(() => {
     </div>
     <!-- 表格 -->
     <div class="table-container" ref="tableContainerRef">
-      <!-- 全局加载遮罩 -->
-      <transition name="mode-fade">
-        <div v-if="globalLoading" class="global-loading-overlay">
-          <div class="loading-content">
-            <span class="loading-spinner"></span>
-            <div class="loading-texts">
-              <div class="loading-title">{{ isAggregate ? '正在切换到聚合视图' : '正在切换到列表视图' }}</div>
-              <div class="loading-subtitle">正在整理告警数据，请稍候…</div>
-            </div>
+      <!-- 全局加载遮罩（不做入场淡入动画，确保与表格列切换同帧立即覆盖） -->
+      <div v-if="globalLoading" class="global-loading-overlay">
+        <div class="loading-content">
+          <span class="loading-spinner"></span>
+          <div class="loading-texts">
+            <div class="loading-title">{{ isAggregate ? '正在切换到聚合视图' : '正在切换到列表视图' }}</div>
+            <div class="loading-subtitle">正在整理告警数据，请稍候…</div>
           </div>
         </div>
-      </transition>
+      </div>
 
       <!-- 统一的表格（支持虚拟滚动） -->
       <el-table
@@ -3068,7 +3066,7 @@ onUnmounted(() => {
   border-radius: 4px;
   font-weight: bold;
 }
-/* 全局加载遮罩样式：轻量半透明磨砂 + 紧凑卡片 */
+/* 全局加载遮罩样式：轻量半透明磨砂 + 紧凑卡片（无入场动画，避免先露出表格跳变） */
 .global-loading-overlay {
   position: absolute;
   inset: 0;
@@ -3130,15 +3128,7 @@ onUnmounted(() => {
   user-select: none;
 }
 
-.mode-fade-enter-active,
-.mode-fade-leave-active {
-  transition: opacity 0.18s ease;
-}
 
-.mode-fade-enter-from,
-.mode-fade-leave-to {
-  opacity: 0;
-}
 :deep(.el-dropdown-menu__item.isActive) {
   color: #409eff !important;
   font-weight: bold !important;
