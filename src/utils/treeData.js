@@ -217,11 +217,9 @@ export function convertAlarmDataToTreeOptimized(alarmData) {
  * @returns {Array} 子节点数组
  */
 export function loadLazyChildren(node) {
-  // 如果已经有缓存的子节点数据，直接返回
+  // 如果已经有缓存的子节点数据，直接返回全量数据（分页/增量加载由表格组件按需切片）
   if (node._cachedChildren && node._cachedChildren.length > 0) {
-    // return node._cachedChildren;
-    // 限制返回数量为前 50 条
-    return node._cachedChildren.slice(0, 50);
+    return node._cachedChildren
   }
 
   // 如果没有缓存数据，返回空数组（理论上不应该发生）

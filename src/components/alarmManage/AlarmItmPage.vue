@@ -9,8 +9,8 @@
  */
 import { closeAlert, getUserGroup, searchData, creatOrder, suspendAlarm, unSuspendAlarm } from '@/api/interface.js'
 import { usePermissionStore } from '@/stores/permissionStore.js'
-import { convertAlarmDataToTreeOptimized, loadLazyChildren } from '@/utils/treeData.js'
-import { Edit, Plus, Minus, Search } from '@element-plus/icons-vue'
+import { convertAlarmDataToTreeOptimized } from '@/utils/treeData.js'
+import { Edit, Plus, Minus, Search, Loading } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, nextTick, ref, onMounted, watch, onUnmounted, h } from 'vue'
 import {
@@ -44,6 +44,36 @@ import * as XLSX from 'xlsx'
 const permissionStore = usePermissionStore()
 // 每页条数：默认为10
 const pageSize = ref(10)
+
+// 聚合模式下子项每次懒加载条数
+const CHILD_PAGE_SIZE = 20
+// 聚合模式下已展开根节点的集合
+const expandedRootIds = ref(new Set())
+// 聚合模式下每个根节点已加载的子项数量：rootId -> count
+const loadedChildCounts = ref({})
+// 正在展开加载中的根节点集合
+const loadingRootIds = ref(new Set())
+// 聚合模式下选中的子项 event_id 集合（与是否展开无关）
+const selectedChildIds = ref(new Set())
+// 非聚合虚拟滚动模式下选中的行 event_id 集合（避免占位行干扰 el-table 全选状态）
+const virtualSelectedIds = ref(new Set())
+// 页面根容器引用，用于直接更新闪烁 CSS 变量（避免定时器触发整表重渲染）
+const itemPageRef = ref(null)
+// 表格区域容器引用，用于动态计算固定表格高度（避免切换模式时高度跳动）
+const tableContainerRef = ref(null)
+// 表格固定高度（px），通过 ResizeObserver 跟随容器尺寸，不随数据/列变化而跳动
+const tableViewportHeight = ref(0)
+let tableResizeObserver = null
+
+const updateTableViewportHeight = () => {
+  const el = tableContainerRef.value
+  if (!el) return
+  // 减去 .table-container 上下 padding(10px * 2)
+  const height = Math.max(200, el.clientHeight - 20)
+  if (height !== tableViewportHeight.value) {
+    tableViewportHeight.value = height
+  }
+}
 
 // 前端本地搜索（不向后端发送请求，在已获取的数据中检索）
 const localSearchText = ref('')
@@ -88,6 +118,10 @@ const matchesRow = (row, keyword) => {
 watch(localSearchText, () => {
   currentPage.value = 1
   startIndex.value = 0
+  if (!isAggregate.value) {
+    clearVirtualSelection()
+  }
+  nextTick(() => resetTableScroll())
 })
 
 // 高亮搜索匹配文本：将关键字在文本中的匹配部分用 <mark> 标签包裹
@@ -107,10 +141,18 @@ const highlightText = (text) => {
 // JS 驱动的全局同步闪烁：所有严重告警圆点绑定同一个 opacity 值，避免 CSS animation 因 DOM 重建导致闪烁不同步
 const blinkOpacity = ref(1)
 let blinkTimer = null
+// 直接操作根容器 CSS 变量，避免每 500ms 触发 Vue 整表重新渲染
+const applyBlinkOpacity = () => {
+  const el = itemPageRef.value
+  if (!el) return
+  el.style.setProperty('--blink-opacity', String(blinkTrigger.value ? blinkOpacity.value : 1))
+}
+watch(blinkTrigger, applyBlinkOpacity, { flush: 'sync' })
 const startBlinkTimer = () => {
   if (blinkTimer) return
   blinkTimer = setInterval(() => {
     blinkOpacity.value = blinkOpacity.value === 1 ? 0.2 : 1
+    applyBlinkOpacity()
   }, 500)
 }
 const stopBlinkTimer = () => {
@@ -252,21 +294,24 @@ const currentPageData = computed(() => {
   // 计算当前页的结束数据的索引
   const end = start + pageSize.value
   // 返回当前页的数据的切片
-  console.log('end', new Date().getTime())
   return displayData.value.slice(start, end)
 })
 // 虚拟滚动相关变量
 const rowHeight = 45 // 每行高度（包括边框），根据实际测量调整
 
-// 动态计算可见行数：根据表格容器实际高度 ÷ 行高 + 缓冲，避免写死导致底部行渲染不到
+// 动态计算可见行数：优先使用表格 body 可视区域高度，避免大分页时渲染全部行
 const getVisibleRowCount = () => {
   const tableEl = tableRef.value?.$el
   if (tableEl) {
     const bodyWrapper = tableEl.querySelector('.el-table__body-wrapper')
     const viewportHeight = bodyWrapper?.clientHeight || tableEl.clientHeight || 540
-    return Math.ceil(viewportHeight / rowHeight) + 3 // +3 作为缓冲，防止行高微小偏差导致末尾行缺失
+    return Math.ceil(viewportHeight / rowHeight) + 6
   }
-  return 15 // 默认值（兼容 DOM 未就绪时）
+  const containerHeight = tableContainerRef.value?.clientHeight
+  if (containerHeight && containerHeight > 0) {
+    return Math.ceil(containerHeight / rowHeight) + 6
+  }
+  return 18 // 默认值（兼容 DOM 未就绪时）
 }
 
 // 计算需要渲染的数据片段（仅用于非聚合模式）
@@ -305,7 +350,7 @@ const virtualDataWithSpacers = computed(() => {
 
     // 添加后置空白行
     const start = (currentPage.value - 1) * pageSize.value
-    const totalRows = Math.min(pageSize.value, displayData.value.length - start)
+    const totalRows = Math.max(0, Math.min(pageSize.value, displayData.value.length - start))
     const renderedRows = virtualData.value.length
     const remainingRows = totalRows - startIndex.value - renderedRows
 
@@ -318,18 +363,410 @@ const virtualDataWithSpacers = computed(() => {
   return virtualData.value
 })
 
-// 处理表格滚动事件
+// 重置表格滚动位置：兼容外层滚动容器和表格内部滚动条
+const resetTableScroll = () => {
+  startIndex.value = 0
+  lastScrollTop.value = 0
+  if (tableRef.value && typeof tableRef.value.setScrollTop === 'function') {
+    tableRef.value.setScrollTop(0)
+  }
+  const tableEl = tableRef.value?.$el
+  const innerWrap = tableEl?.querySelector?.('.el-table__body-wrapper .el-scrollbar__wrap')
+  if (innerWrap) innerWrap.scrollTop = 0
+  if (tableContainerRef.value) {
+    tableContainerRef.value.scrollTop = 0
+  }
+}
+
+// ==================== 聚合模式：根节点 + 展开子项面板（内部独立滚动、增量懒加载、独立选择） ====================
+
+// 获取根节点缓存的全部子项
+const getCachedChildren = (root) => {
+  if (!root) return []
+  if (Array.isArray(root._cachedChildren)) return root._cachedChildren
+  if (Array.isArray(root.children)) return root.children
+  return []
+}
+
+// 根据 event_id 查找根节点原始数据
+const findRootById = (rootId) => {
+  return tableData.value.find((node) => node.event_id === rootId)
+}
+
+// 聚合模式表格只渲染根节点，子项在展开面板内渲染
+const displayTableData = computed(() => {
+  if (isAggregate.value) {
+    // 仅渲染真正的聚合根节点：避免切换聚合模式瞬间（新数据尚未返回时）
+    // 把非聚合的平铺告警当作聚合根一次性渲染几百行导致页面卡死
+    return currentPageData.value.filter((row) => row && row.isHostNode)
+  }
+  return pageSize.value > 10 ? virtualDataWithSpacers.value : virtualData.value
+})
+
+// 获取根节点已加载的子项（默认 20 条，滚动继续增量加载）
+const getLoadedChildren = (root) => {
+  if (!root) return []
+  const children = getCachedChildren(root)
+  const count = Math.min(loadedChildCounts.value[root.event_id] ?? CHILD_PAGE_SIZE, children.length)
+  return children.slice(0, count)
+}
+
+const getTotalChildCount = (root) => getCachedChildren(root).length
+
+// 展开面板 el-scrollbar 实例登记表（按根节点 event_id）
+const childrenScrollbarRefs = new Map()
+const registerChildrenScrollbar = (rootId, el) => {
+  if (el) childrenScrollbarRefs.set(rootId, el)
+  else childrenScrollbarRefs.delete(rootId)
+}
+
+// 展开面板内部滚动到底部时，仅加载当前根节点的下一批子项
+const handleChildrenScroll = (event, rootId) => {
+  const scrollbar = childrenScrollbarRefs.get(rootId)
+  const wrap = scrollbar?.wrapRef?.value ?? scrollbar?.wrapRef
+  const el = wrap || event?.target
+  if (!el) return
+  if (el.scrollHeight - el.scrollTop - el.clientHeight <= 30) {
+    loadMoreChildren(rootId)
+  }
+}
+
+// 表格行类名
+const getTableRowClassName = ({ row }) => {
+  if (!row) return ''
+  if (row.__spacer__) return 'spacer-row'
+  if (isAggregate.value) {
+    return `aggregate-root-row ${getRowClassName({ row })}`
+  }
+  return getRowClassName({ row })
+}
+
+// 表格行样式
+const getTableRowStyle = ({ row }) => {
+  if (row.__spacer__) return { height: row.__height__ + 'px', padding: 0 }
+  return { height: '45px' }
+}
+
+const isRootLoading = (rootId) => loadingRootIds.value.has(rootId)
+
+// 继续加载某个根节点的下一批子项
+const loadMoreChildren = (rootId) => {
+  if (!isAggregate.value) return
+  const root = findRootById(rootId)
+  if (!root) return
+  const total = getCachedChildren(root).length
+  const current = loadedChildCounts.value[rootId] ?? CHILD_PAGE_SIZE
+  if (current >= total) return
+  // 数据已在内存，直接追加下一批，避免人工延迟造成卡顿感
+  const nextCount = Math.min(current + CHILD_PAGE_SIZE, total)
+  loadedChildCounts.value = { ...loadedChildCounts.value, [rootId]: nextCount }
+}
+
+
+
+// ==================== 聚合模式选择（与展开状态解耦） ====================
+
+const isChildSelected = (eventId) => selectedChildIds.value.has(eventId)
+
+const getSelectedChildCount = (root) => {
+  let count = 0
+  const selected = selectedChildIds.value
+  getCachedChildren(root).forEach((child) => {
+    if (selected.has(child.event_id)) count++
+  })
+  return count
+}
+
+// 根节点是否全选（需检查全部子项，不受已加载/展开数量限制）
+const isRootChecked = (rootOrId) => {
+  const root = typeof rootOrId === 'string' ? findRootById(rootOrId) : rootOrId
+  const children = getCachedChildren(root)
+  if (children.length === 0) return false
+  return children.every((child) => selectedChildIds.value.has(child.event_id))
+}
+
+// 根节点是否半选
+const isRootIndeterminate = (rootOrId) => {
+  const root = typeof rootOrId === 'string' ? findRootById(rootOrId) : rootOrId
+  const children = getCachedChildren(root)
+  if (children.length === 0) return false
+  const selectedCount = getSelectedChildCount(root)
+  return selectedCount > 0 && selectedCount < children.length
+}
+
+// 同步 selectedRows（供批量关闭/导出等复用）
+const syncSelectedRowsFromIds = () => {
+  if (!isAggregate.value) return
+  if (selectedChildIds.value.size === 0) {
+    selectedRows.value = []
+    return
+  }
+  const nodeMap = new Map()
+  tableData.value.forEach((root) => {
+    getCachedChildren(root).forEach((child) => nodeMap.set(child.event_id, child))
+  })
+  const rows = []
+  selectedChildIds.value.forEach((eventId) => {
+    const row = nodeMap.get(eventId)
+    if (row) rows.push(row)
+  })
+  selectedRows.value = rows
+}
+
+watch(selectedChildIds, () => {
+  syncSelectedRowsFromIds()
+})
+
+// 数据刷新/重新加载后，清理已不存在的选中项并同步 selectedRows，同时恢复展开面板
+watch(tableData, async () => {
+  if (!isAggregate.value) {
+    // 非聚合虚拟滚动模式：数据变化后清理已不存在的选中项并同步 selectedRows
+    if (virtualSelectedIds.value.size > 0) {
+      const existingIds = new Set(tableData.value.map((row) => row.event_id))
+      const next = new Set()
+      virtualSelectedIds.value.forEach((id) => {
+        if (existingIds.has(id)) next.add(id)
+      })
+      if (next.size !== virtualSelectedIds.value.size) {
+        virtualSelectedIds.value = next
+      } else {
+        syncVirtualSelectedRowsFromIds()
+      }
+    }
+    // 非聚合模式下数据刷新（搜索/刷新/关闭）后重置表格滚动位置，避免停留在旧位置显示空白
+    await nextTick()
+    resetTableScroll()
+    return
+  }
+  if (selectedChildIds.value.size > 0) {
+    const existingIds = new Set()
+    tableData.value.forEach((root) => {
+      getCachedChildren(root).forEach((child) => existingIds.add(child.event_id))
+    })
+    const next = new Set()
+    selectedChildIds.value.forEach((id) => {
+      if (existingIds.has(id)) next.add(id)
+    })
+    if (next.size !== selectedChildIds.value.size) {
+      selectedChildIds.value = next
+    } else {
+      syncSelectedRowsFromIds()
+    }
+  } else {
+    selectedRows.value = []
+  }
+  // 数据替换后恢复已展开节点的展开状态
+  await nextTick()
+  expandedRootIds.value.forEach((rootId) => {
+    const root = findRootById(rootId)
+    if (root && tableRef.value) {
+      tableRef.value.toggleRowExpansion(root, true)
+    }
+  })
+})
+
+const applySelectedChildIds = (nextSet) => {
+  selectedChildIds.value = nextSet
+  // 同步更新，保证批量关闭/导出立即拿到最新选中数据
+  syncSelectedRowsFromIds()
+}
+
+const clearAggregateSelection = () => {
+  if (selectedChildIds.value.size > 0) {
+    selectedChildIds.value = new Set()
+  }
+  if (isAggregate.value) selectedRows.value = []
+}
+
+// 根节点勾选/取消：作用于该根节点下全部子项（包括未展开、未加载的子项）
+const toggleRootSelection = (row, checked) => {
+  const root = findRootById(row.event_id) || row
+  const children = getCachedChildren(root)
+  const next = new Set(selectedChildIds.value)
+  const shouldSelect = typeof checked === 'boolean' ? checked : !isRootChecked(root)
+  children.forEach((child) => {
+    if (shouldSelect) next.add(child.event_id)
+    else next.delete(child.event_id)
+  })
+  applySelectedChildIds(next)
+}
+
+// 子项勾选/取消
+const toggleChildSelection = (row, checked) => {
+  const next = new Set(selectedChildIds.value)
+  const shouldSelect = typeof checked === 'boolean' ? checked : !next.has(row.event_id)
+  if (shouldSelect) next.add(row.event_id)
+  else next.delete(row.event_id)
+  applySelectedChildIds(next)
+}
+
+// 获取当前页全部子项 event_id
+const getCurrentPageChildIds = () => {
+  const ids = []
+  currentPageData.value.forEach((root) => {
+    if (!root || root.__spacer__) return
+    getCachedChildren(root).forEach((child) => ids.push(child.event_id))
+  })
+  return ids
+}
+
+// 当前页子项全选状态
+const isPageAllSelected = computed(() => {
+  if (!isAggregate.value) return false
+  const ids = getCurrentPageChildIds()
+  if (ids.length === 0) return false
+  const selected = selectedChildIds.value
+  return ids.every((id) => selected.has(id))
+})
+
+const isPageIndeterminate = computed(() => {
+  if (!isAggregate.value) return false
+  const ids = getCurrentPageChildIds()
+  if (ids.length === 0) return false
+  const selected = selectedChildIds.value
+  let count = 0
+  ids.forEach((id) => {
+    if (selected.has(id)) count++
+  })
+  return count > 0 && count < ids.length
+})
+
+// 表头/工具栏全选（仅当前页，覆盖已折叠与未加载的子项）
+const toggleSelectAllAggregate = async () => {
+  const ids = getCurrentPageChildIds()
+  if (ids.length === 0) return
+  const next = new Set(selectedChildIds.value)
+  if (isPageAllSelected.value) {
+    ids.forEach((id) => next.delete(id))
+  } else {
+    ids.forEach((id) => next.add(id))
+  }
+  applySelectedChildIds(next)
+}
+
+// 聚合模式反选：翻转当前页全部子项的选中状态
+const reverseSelectionAggregate = () => {
+  const ids = getCurrentPageChildIds()
+  if (ids.length === 0) return
+  const next = new Set(selectedChildIds.value)
+  ids.forEach((id) => {
+    if (next.has(id)) next.delete(id)
+    else next.add(id)
+  })
+  applySelectedChildIds(next)
+}
+
+// ==================== 非聚合虚拟滚动模式选择（pageSize > 10） ====================
+
+const isVirtualRowSelected = (eventId) => virtualSelectedIds.value.has(eventId)
+
+const syncVirtualSelectedRowsFromIds = () => {
+  if (isAggregate.value) return
+  if (virtualSelectedIds.value.size === 0) {
+    selectedRows.value = []
+    return
+  }
+  const rowMap = new Map()
+  tableData.value.forEach((row) => {
+    if (row && row.event_id !== undefined && row.event_id !== null) {
+      rowMap.set(row.event_id, row)
+    }
+  })
+  const rows = []
+  virtualSelectedIds.value.forEach((eventId) => {
+    const row = rowMap.get(eventId)
+    if (row) rows.push(row)
+  })
+  selectedRows.value = rows
+}
+
+watch(virtualSelectedIds, () => {
+  syncVirtualSelectedRowsFromIds()
+})
+
+const applyVirtualSelectedIds = (nextSet) => {
+  virtualSelectedIds.value = nextSet
+  syncVirtualSelectedRowsFromIds()
+}
+
+const clearVirtualSelection = () => {
+  if (virtualSelectedIds.value.size > 0) {
+    virtualSelectedIds.value = new Set()
+  }
+  if (!isAggregate.value) selectedRows.value = []
+}
+
+const toggleVirtualRowSelection = (row, checked) => {
+  const next = new Set(virtualSelectedIds.value)
+  const shouldSelect = typeof checked === 'boolean' ? checked : !next.has(row.event_id)
+  if (shouldSelect) next.add(row.event_id)
+  else next.delete(row.event_id)
+  applyVirtualSelectedIds(next)
+}
+
+const getCurrentPageIds = () => {
+  const ids = []
+  currentPageData.value.forEach((row) => {
+    if (!row || row.__spacer__) return
+    if (row.event_id !== undefined && row.event_id !== null) ids.push(row.event_id)
+  })
+  return ids
+}
+
+const isVirtualPageAllSelected = computed(() => {
+  if (isAggregate.value) return false
+  const ids = getCurrentPageIds()
+  if (ids.length === 0) return false
+  const selected = virtualSelectedIds.value
+  return ids.every((id) => selected.has(id))
+})
+
+const isVirtualPageIndeterminate = computed(() => {
+  if (isAggregate.value) return false
+  const ids = getCurrentPageIds()
+  if (ids.length === 0) return false
+  const selected = virtualSelectedIds.value
+  let count = 0
+  ids.forEach((id) => {
+    if (selected.has(id)) count++
+  })
+  return count > 0 && count < ids.length
+})
+
+const toggleSelectAllVirtual = () => {
+  const ids = getCurrentPageIds()
+  if (ids.length === 0) return
+  if (isVirtualPageAllSelected.value) {
+    applyVirtualSelectedIds(new Set())
+  } else {
+    applyVirtualSelectedIds(new Set(ids))
+  }
+}
+
+const reverseSelectionVirtual = () => {
+  const ids = getCurrentPageIds()
+  if (ids.length === 0) return
+  const next = new Set(virtualSelectedIds.value)
+  ids.forEach((id) => {
+    if (next.has(id)) next.delete(id)
+    else next.add(id)
+  })
+  applyVirtualSelectedIds(next)
+}
+
+// 处理表格滚动事件（同时兼容外层容器原生事件和 el-table 内部滚动事件）
 const handleTableScroll = (event) => {
   if (!isAggregate.value && pageSize.value > 10) {
-    // 从事件对象中获取scrollTop
-    const scrollTop = event.target?.scrollTop || event.scrollTop || 0
+    // 外层容器为原生事件（event.target.scrollTop），el-table 内部滚动为自定义对象（{scrollTop}）
+    const scrollTop = event?.target ? event.target.scrollTop ?? 0 : event?.scrollTop ?? 0
 
     // 计算新的起始索引（相对于当前页的偏移量）
     const newIndex = Math.floor(scrollTop / rowHeight)
 
     // 计算最大允许的起始索引（确保不会超出范围）
     const visibleCount = getVisibleRowCount()
-    const maxStartIndex = Math.min(pageSize.value, displayData.value.length - (currentPage.value - 1) * pageSize.value) - visibleCount
+    const currentPageRows = Math.max(0, Math.min(pageSize.value, displayData.value.length - (currentPage.value - 1) * pageSize.value))
+    const maxStartIndex = Math.max(0, currentPageRows - visibleCount)
 
     // 限制起始索引在合理范围内
     const clampedIndex = Math.max(0, Math.min(newIndex, maxStartIndex))
@@ -347,17 +784,22 @@ const handleTableScroll = (event) => {
   }
 }
 
+// 预构建行号索引，避免每行渲染时对全量数据做 findIndex（大分页下性能更好）
+const rowIndexMap = computed(() => {
+  const map = new Map()
+  displayData.value.forEach((item, idx) => {
+    if (item && item.event_id !== undefined && item.event_id !== null) {
+      map.set(item.event_id, idx + 1)
+    }
+  })
+  return map
+})
+
 // 获取真实行索引（用于序号显示）
 const getRealRowIndex = (row) => {
   if (!row || row.__spacer__) return ''
-
-  // 在displayData中查找该行的实际索引（支持本地搜索过滤后的数据）
-  const realIndex = displayData.value.findIndex(item => item.event_id === row.event_id)
-
-  if (realIndex === -1) return ''
-
-  // 返回从1开始的序号
-  return realIndex + 1
+  const index = rowIndexMap.value.get(row.event_id)
+  return index ?? ''
 }
 
 /**
@@ -413,12 +855,33 @@ const initTableData = async () => {
   }
 }
 
+// 等待表格完成 DOM 更新与列宽/布局重算（避免遮罩提前消失看到列宽跳变）
+const waitForTableLayout = async () => {
+  await nextTick()
+  tableRef.value?.doLayout?.()
+  await nextTick()
+  if (typeof requestAnimationFrame !== 'undefined') {
+    await new Promise((resolve) => {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => resolve())
+      })
+    })
+  } else {
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+  tableRef.value?.doLayout?.()
+}
+
 // 监听 isAggregate 变化，自动重新加载数据
 watch(isAggregate, async (newVal, oldVal) => {
   if (newVal === oldVal) return
   globalLoading.value = true
+  // 遮罩至少展示一小段时间，避免数据返回过快时一闪而过
+  const minShowTime = new Promise((resolve) => setTimeout(resolve, 120))
   try {
     // 清空当前选择行
+    clearAggregateSelection()
+    clearVirtualSelection()
     selectedRows.value = []
     tableRef.value?.clearSelection()
     // 清除展开状态
@@ -426,11 +889,17 @@ watch(isAggregate, async (newVal, oldVal) => {
     await initTableData()
     // 重置到第一页
     currentPage.value = 1
+    // 重置滚动位置，避免切换模式后停留在旧滚动位置
+    resetTableScroll()
 
-    // 等待DOM更新完成后重新同步状态
-    await nextTick()
-    syncExpandStates()
-    await new Promise((resolve) => setTimeout(resolve, 500))
+    // 等待 DOM 更新、列宽/表格布局完全重算、两帧渲染稳定后再隐藏遮罩
+    await waitForTableLayout()
+    resetTableScroll()
+    await syncExpandStates()
+    await waitForTableLayout()
+    resetTableScroll()
+
+    await minShowTime
   } catch (error) {
     console.error('聚合模式切换失败:', error)
   } finally {
@@ -442,11 +911,16 @@ const globalLoading = ref(false)
 
 // 清除所有展开状态
 const clearExpandStates = () => {
-  expandedRows.value.clear()
-  // 如果使用了Element Plus的树形表格，也需要清除其内部状态
-  if (tableRef.value && typeof tableRef.value.setExpandedKeys === 'function') {
-    tableRef.value.setExpandedKeys([])
+  // 收起表格中已展开的根节点
+  if (tableRef.value) {
+    expandedRootIds.value.forEach((rootId) => {
+      const root = tableData.value.find((node) => node.event_id === rootId)
+      if (root) tableRef.value.toggleRowExpansion(root, false)
+    })
   }
+  expandedRootIds.value = new Set()
+  loadedChildCounts.value = {}
+  loadingRootIds.value = new Set()
   blinkTrigger.value = false
 }
 
@@ -457,6 +931,15 @@ const syncExpandStates = async () => {
 }
 
 onMounted(async () => {
+  // 初始化固定表格高度并监听容器尺寸变化，保证切换模式时表格高度稳定
+  await nextTick()
+  updateTableViewportHeight()
+  if (typeof ResizeObserver !== 'undefined' && tableContainerRef.value) {
+    tableResizeObserver = new ResizeObserver(() => {
+      updateTableViewportHeight()
+    })
+    tableResizeObserver.observe(tableContainerRef.value)
+  }
   // 在模版挂载前初始化表格数据，当模版挂载时数据就已经准备好
   await initTableData()
 
@@ -502,213 +985,23 @@ const handleOptimizedParentSelection = (parentRow, isSelected) => {
 // 全选功能函数
 const handleSelectAll = async () => {
   if (!isAggregate.value) {
-    // 非聚合模式优化逻辑
-    const currentSelection = tableRef.value?.getSelectionRows() || []
-    const currentPageRows = currentPageData.value
-
-    console.log('非聚合模式全选操作')
-    console.log('当前选中行数:', currentSelection.length)
-    console.log('当前页总行数:', currentPageRows.length)
-
-    // 判断当前页面的选中状态
-    const currentPageSelectedCount = currentPageRows.filter((row) => currentSelection.some((selected) => selected.event_id === row.event_id)).length
-    // 检查是否当前页所有行都已选中
-    const isCurrentPageFullySelected = currentPageSelectedCount === currentPageRows.length && currentPageRows.length > 0
-    if (isCurrentPageFullySelected) {
-      // 当前页面所有行都已选中 -> 取消全选
-      console.log('取消非聚合全选')
-      tableRef.value?.clearSelection()
-      selectedRows.value = []
-    } else {
-      // 当前页面有未选中的行 -> 手动选中所有行
-      console.log('执行非聚合全选')
-      selectedRows.value = []
-
-      // 先清除当前选择
-      tableRef.value?.clearSelection()
-
-      // 手动选中当前页所有行
-      currentPageRows.forEach((row) => {
-        tableRef.value?.toggleRowSelection(row, true)
-      })
-    }
-
+    // 非聚合模式统一使用独立选择逻辑（避免虚拟占位行与原生多选列混合导致全选状态异常）
+    toggleSelectAllVirtual()
     return
   }
-  // 获取当前页的所有根节点
-  const allRootNodes = currentPageData.value.filter((row) => row.hasChildren)
-
-  // 检查是否有根节点未被展开
-  const unexpandedRootNodes = allRootNodes.filter((rootNode) => !expandedRows.value.has(rootNode.event_id))
-
-  // 如果有未展开的根节点，提示用户
-  if (unexpandedRootNodes.length > 0) {
-    // 如果已有消息实例，先关闭所有消息
-    if (messageInstance.value) {
-      ElMessage.closeAll()
-      await new Promise((resolve) => setTimeout(resolve, 0))
-    }
-
-    // 显示警告消息
-    messageInstance.value = ElMessage.warning({
-      message: `请展开所有根节点后再进行批量选择操作`,
-      duration: 3000,
-      offset: window.innerHeight / 2 - 20,
-      onClose: () => {
-        messageInstance.value = null
-      },
-    })
-    return
-  }
-  // 聚合模式下的全选逻辑
-  const currentSelection = tableRef.value?.getSelectionRows() || []
-  const currentPageRows = currentPageData.value
-
-  // 检查是否所有根节点都被选中
-  const rootNodes = currentPageRows.filter((row) => row.hasChildren)
-  const allRootsSelected = rootNodes.every((root) => currentSelection.some((selected) => selected.event_id === root.event_id))
-
-  if (allRootsSelected && rootNodes.length > 0) {
-    // 当前所有根节点都已选中 -> 取消全选
-    console.log('取消聚合全选')
-    tableRef.value?.clearSelection()
-    selectedRows.value = []
-
-    // 收集所有需要取消的子节点
-    const cancelOperations = []
-    // 确保所有子节点也被取消
-    rootNodes.forEach((root) => {
-      let childNodes = []
-      if (root.children && root.children.length > 0) {
-        childNodes = root.children
-      } else if (root._cachedChildren) {
-        childNodes = root._cachedChildren
-      }
-
-      childNodes.forEach((child) => {
-        cancelOperations.push({ action: 'deselect', node: child })
-      })
-    })
-    // 使用批量操作取消所有子节点（与直接点击根节点相同的逻辑）
-    if (cancelOperations.length > 0) {
-      batchUpdateSelection(cancelOperations)
-    }
-  } else {
-    // 执行聚合全选
-    console.log('执行聚合全选')
-    selectedRows.value = []
-    tableRef.value?.toggleAllSelection()
-    // 智能同步父子节点状态
-    // 使用您现有的优化函数
-    nextTick(() => {
-      setTimeout(() => {
-        rootNodes.forEach((root) => {
-          // 先确保根节点被选中
-          tableRef.value?.toggleRowSelection(root, true)
-          // 重用您现有的优化处理函数
-          handleOptimizedParentSelection(root, true)
-        })
-
-        // 更新最终状态
-        setTimeout(() => {
-          if (tableRef.value) {
-            selectedRows.value = tableRef.value.getSelectionRows()
-          }
-        }, 100)
-      }, 50)
-    })
-  }
+  // 聚合模式：直接对当前页根节点下的全部子项做全选/取消（无需展开）
+  await toggleSelectAllAggregate()
 }
 
 // 反选功能函数
 const handleReverseSelection = async () => {
   // 非聚合模式
   if (!isAggregate.value) {
-    const allRows = currentPageData.value
-    allRows.forEach((row) => {
-      tableRef.value?.toggleRowSelection(row, !selectedRows.value.some((selected) => selected.event_id === row.event_id))
-    })
+    reverseSelectionVirtual()
     return
   }
-  // 获取当前页的所有根节点
-  const allRootNodes = currentPageData.value.filter((row) => row.hasChildren)
-
-  // 检查是否有根节点未被展开
-  const unexpandedRootNodes = allRootNodes.filter((rootNode) => !expandedRows.value.has(rootNode.event_id))
-
-  // 如果有未展开的根节点，提示用户
-  if (unexpandedRootNodes.length > 0) {
-    // 如果已有消息实例，先关闭所有消息
-    if (messageInstance.value) {
-      ElMessage.closeAll()
-      await new Promise((resolve) => setTimeout(resolve, 0))
-    }
-
-    // 显示警告消息
-    messageInstance.value = ElMessage.warning({
-      message: `请展开所有根节点后再进行批量选择操作`,
-      duration: 3000,
-      offset: window.innerHeight / 2 - 20,
-      onClose: () => {
-        messageInstance.value = null
-      },
-    })
-    return
-  }
-  // 聚合模式
-  const rootNodes = currentPageData.value.filter((row) => row.hasChildren)
-  const currentSelection = tableRef.value?.getSelectionRows() || []
-  const operations = []
-  // 处理根节点反选
-  rootNodes.forEach((root) => {
-    // 获取根节点和子节点的当前选中状态
-    const isRootSelected = currentSelection.some((selected) => selected.event_id === root.event_id)
-    const childNodes = root.children || root._cachedChildren || []
-    const selectedChildCount = childNodes.filter((child) => currentSelection.some((selected) => selected.event_id === child.event_id)).length
-    // 判断当前状态
-    const isFullySelected = isRootSelected && selectedChildCount === childNodes.length && childNodes.length > 0
-    const isFullyUnselected = !isRootSelected && selectedChildCount === 0
-    const isPartiallySelected = selectedChildCount > 0 && selectedChildCount < childNodes.length
-
-    // 根据当前状态决定反选操作
-    if (isFullySelected) {
-      // 完全选中状态 -> 取消全选（复用根节点点击逻辑）
-      console.log('取消根节点全选:', root.event_id)
-      tableRef.value?.toggleRowSelection(root, false)
-      handleOptimizedParentSelection(root, false)
-    } else if (isFullyUnselected) {
-      // 完全未选状态 -> 全选（复用根节点点击逻辑）
-      console.log('选中根节点全选:', root.event_id)
-      tableRef.value?.toggleRowSelection(root, true)
-      handleOptimizedParentSelection(root, true)
-    } else if (isPartiallySelected) {
-      console.log('优化部分选中反选:', root.event_id)
-
-      // 精确反选子节点：已选的取消，未选的选中
-      childNodes.forEach((child) => {
-        const isChildCurrentlySelected = currentSelection.some((selected) => selected.event_id === child.event_id)
-
-        if (isChildCurrentlySelected) {
-          // 当前已选中的子节点 -> 取消选择
-          console.log('取消子节点选择:', child.event_id)
-          operations.push({ action: 'deselect', node: child })
-        } else {
-          // 当前未选中的子节点 -> 选中
-          console.log('选中子节点:', child.event_id)
-          operations.push({ action: 'select', node: child })
-        }
-      })
-      // 执行批量操作
-      batchUpdateSelection(operations)
-    }
-  })
-
-  // 更新选中状态
-  setTimeout(() => {
-    if (tableRef.value) {
-      selectedRows.value = tableRef.value.getSelectionRows()
-    }
-  }, 100)
+  // 聚合模式：翻转当前页全部子项的选中状态（无需展开）
+  reverseSelectionAggregate()
 }
 
 // 每页条数：默认为10
@@ -726,19 +1019,18 @@ const handleSizeChange = (size) => {
   // 将响应式变量blinkTrigger的值设置为false，用于关闭闪烁效果
   blinkTrigger.value = false
 
-  // 重置虚拟滚动状态
-  startIndex.value = 0
-  lastScrollTop.value = 0
-  if (tableRef.value && tableRef.value.setScrollTop) {
-    tableRef.value.setScrollTop(0)
-  }
-
-  // 将响应式变量pageSize的值更新为新的每页显示数量
+  // 将响应式变量pageSize的值更新为新的每页显示数量并重置到第一页
   pageSize.value = size
-  // 将响应式变量currentPage的值重置为第一页，currentPage绑定到分页组件的当前页码属性
   currentPage.value = 1
+  if (!isAggregate.value) {
+    clearVirtualSelection()
+  }
+  tableRef.value?.clearSelection()
+  // 重置虚拟滚动状态与滚动容器位置
+  resetTableScroll()
   // 等待DOM更新完成
   nextTick(() => {
+    resetTableScroll()
     // 将响应式变量blinkTrigger的值设置为true，用于重启闪烁效果，同步闪烁效果
     blinkTrigger.value = true
   })
@@ -752,11 +1044,14 @@ const handleCurrentChange = (page) => {
   // page是分页组件current-change事件传递的参数，表示当前页码
   // 将响应式变量currentPage的值更新为新的页码，currentPage绑定到分页组件的当前页码属性
   currentPage.value = page
-  // 重置虚拟滚动状态
-  startIndex.value = 0
-  if (tableRef.value && tableRef.value.setScrollTop) {
-    tableRef.value.setScrollTop(0)
+  if (!isAggregate.value) {
+    clearVirtualSelection()
   }
+  // 重置虚拟滚动状态与滚动容器位置（else 外层容器仍停留在旧位置导致显示空白）
+  resetTableScroll()
+  nextTick(() => {
+    resetTableScroll()
+  })
 }
 
 /**
@@ -764,6 +1059,9 @@ const handleCurrentChange = (page) => {
  * @param selection - 当前选中行的数组
  */
 const handleSelectionChange = debounce((selection) => {
+  // 聚合/非聚合均使用自定义选择逻辑，忽略表格内部选择事件
+  if (!isAggregate.value) return
+  if (isAggregate.value) return
   // 防止在同步过程中触发额外的处理
   if (isSyncingSelection) {
     console.log('跳过选择变更处理，正在同步中...')
@@ -793,6 +1091,9 @@ const handleSelectionChange = debounce((selection) => {
 let isRowSelectProcessing = false
 // 新增：自定义行选择处理函数
 const handleRowSelect = (selection, row) => {
+  // 聚合/非聚合均使用自定义选择逻辑，忽略表格内部选择事件
+  if (!isAggregate.value) return
+  if (isAggregate.value) return
   console.log('行选择事件:', row.event_id, row.hasChildren)
   console.log('行选择事件:', selectedEventIds.value)
   // 设置处理中标志，防止 handleSelectionChange 干扰
@@ -853,87 +1154,9 @@ const handleRowSelect = (selection, row) => {
 //   })
 // }
 /**
- * 处理表头全选框点击事件
- * 在聚合模式下检查根节点展开状态，若全部展开则执行默认全选逻辑
+ * 处理表头全选框点击事件（已全部改用自定义多选列，此处保留空实现避免历史引用）
  */
-const handleSelectAllHeader = async (selection) => {
-  console.log('表头全选框被点击')
-
-  // 非聚合模式：选中/取消选中当前页的全部数据
-  if (!isAggregate.value) {
-    console.log('非聚合模式，切换当前页全部数据的选中状态')
-
-    // 判断是全选还是取消全选：如果selection为空数组，说明是取消全选
-    const isSelectAll = selection.length > 0
-
-    if (isSelectAll) {
-      // 全选：选中当前页全部数据
-      selectedRows.value = currentPageData.value
-
-      // 同时更新表格的选中状态，确保UI同步
-      nextTick(() => {
-        tableRef.value?.clearSelection()
-        currentPageData.value.forEach((row) => {
-          tableRef.value?.toggleRowSelection(row, true)
-        })
-      })
-    } else {
-      // 取消全选：清空选中状态
-      selectedRows.value = []
-
-      // 同时更新表格的选中状态
-      nextTick(() => {
-        tableRef.value?.clearSelection()
-      })
-    }
-    return
-  }
-
-  // 聚合模式：先检查根节点展开状态
-  const allRootNodes = currentPageData.value.filter((row) => row.hasChildren)
-  const unexpandedRootNodes = allRootNodes.filter((rootNode) => !expandedRows.value.has(rootNode.event_id))
-
-  // 如果有未展开的根节点，提示用户
-  if (unexpandedRootNodes.length > 0) {
-    // 阻止默认的全选行为
-    // 注意：Element Plus 的 select-all 事件无法直接阻止，我们通过不执行后续操作来实现
-
-    // 如果已有消息实例，先关闭所有消息
-    if (messageInstance.value) {
-      ElMessage.closeAll()
-      await new Promise((resolve) => setTimeout(resolve, 0))
-    }
-
-    // 显示警告消息
-    messageInstance.value = ElMessage.warning({
-      message: `请展开所有根节点后再进行批量选择操作`,
-      duration: 3000,
-      offset: window.innerHeight / 2 - 20,
-      onClose: () => {
-        messageInstance.value = null
-      },
-    })
-
-    // 重要：恢复表格的选中状态到点击前的状态
-    // 因为 select-all 事件已经触发了全选/取消全选，我们需要撤销这个操作
-    nextTick(() => {
-      tableRef.value?.clearSelection()
-      // 恢复之前的选中状态
-      if (selectedRows.value.length > 0) {
-        selectedRows.value.forEach((row) => {
-          tableRef.value?.toggleRowSelection(row, true)
-        })
-      }
-    })
-
-    return
-  }
-
-  // 所有根节点都已展开，执行默认的全选逻辑
-  console.log('所有根节点已展开，执行默认全选逻辑')
-  // 只需要更新 selectedRows 即可
-  selectedRows.value = selection
-}
+const handleSelectAllHeader = () => {}
 // 辅助函数：根据子节点ID找到父节点
 const findParentNode = (childEventId) => {
   for (const node of tableData.value) {
@@ -955,8 +1178,9 @@ const findParentNode = (childEventId) => {
  * 这个代码块主要用于在表格数据加载后，根据已选中的行 ID 自动勾选对应的表格行
  */
 nextTick(() => {
-  // 检查是否有选中的行数据
-  if (selectedRows.value.length > 0) {
+  // 聚合模式使用自定义选择逻辑，这里仅处理非聚合模式
+  if (!isAggregate.value && selectedRows.value.length > 0) {
+    // 遍历所有选中的行
     // 遍历所有选中的行
     selectedRows.value.forEach((row) => {
       // 在表格数据中查找与当前选中行 event_id 相匹配的数据项
@@ -1208,6 +1432,9 @@ const suspend = async (row) => {
     // 等待接口完成后刷新数据
     await nextTick()
     await new Promise((resolve) => setTimeout(resolve, 300))
+    // 清空聚合模式选中集合，避免刷新后残留选中项
+    clearAggregateSelection()
+    clearVirtualSelection()
     // 刷新数据
     refresh()
     // 清空选中行数组
@@ -1229,6 +1456,8 @@ const suspend = async (row) => {
 
   } catch (error) {
     // 清空选中行数组
+    clearAggregateSelection()
+    clearVirtualSelection()
     selectedRows.value = []
     // 用户点击取消或接口失败
     if (error === 'cancel' || error === 'close') {
@@ -1398,6 +1627,8 @@ const closeCurrentAlert = async () => {
     }
     console.log('tableData2', tableData.value)
     // 清空选中行数组
+    clearAggregateSelection()
+    clearVirtualSelection()
     selectedRows.value = []
     // 清除表格的选中状态，这样即使旧数据重新被加载进来，也不会保持选择状态
     tableRef.value?.clearSelection()
@@ -1447,178 +1678,55 @@ const closeCurrentAlert = async () => {
   }
 }
 
-// 从树形结构中移除节点的辅助函数
+// 从树形结构中移除已关闭的子项
 const removeNodesFromTree = (treeData, eventIdsToRemove) => {
-  if (!tableRef.value) return
-
-  const lazyTreeNodeMap = tableRef.value.store.states.lazyTreeNodeMap.value
-  console.log('lazyTreeNodeMap', lazyTreeNodeMap)
-  console.log('treeData', treeData)
-  // 记录需要更新的根节点
-  const rootNodesToUpdate = new Set()
+  const removeSet = new Set(eventIdsToRemove)
+  const expandedNext = new Set(expandedRootIds.value)
+  const countsNext = { ...loadedChildCounts.value }
 
   for (let i = treeData.length - 1; i >= 0; i--) {
     const node = treeData[i]
-    console.log('node', node)
-    const parentNode = lazyTreeNodeMap[node.event_id]
-    console.log('parentNode1', parentNode)
-    // 如果是根节点（聚合模式下的主机节点）
     if (node.isHostNode) {
-      // 检查根节点本身是否需要被移除
-      if (eventIdsToRemove.includes(node.event_id)) {
-        console.log('移除根节点', node)
-        // 清除该根节点的展开状态记录
-        if (expandedRows.value.has(node.event_id)) {
-          expandedRows.value.delete(node.event_id)
-          console.log('已清除根节点展开状态记录:', node.event_id)
-        }
-        // 根节点本身需要关闭：移除整个根节点及其所有子节点
+      // 根节点本身被关闭：移除整个根节点
+      if (removeSet.has(node.event_id)) {
         treeData.splice(i, 1)
+        expandedNext.delete(node.event_id)
+        delete countsNext[node.event_id]
         continue
       }
-      console.log('执行到这了。。。。。' + '')
-      // 处理子节点的移除
-      if (node._cachedChildren && node._cachedChildren.length > 0) {
-        let hasChanges = false
-        // 从 children 数组中移除需要关闭的子节点
-        for (let j = node._cachedChildren.length - 1; j >= 0; j--) {
-          const child = node._cachedChildren[j]
-          if (eventIdsToRemove.includes(child.event_id)) {
-            console.log('移除子节点:', child.event_id)
-            node._cachedChildren.splice(j, 1)
-            node.children.splice(j, 1)
-            hasChanges = true
-            console.log('parentNode', parentNode)
-            if (parentNode && j < parentNode.length) {
-              parentNode.splice(j, 1)
-            }
-            console.log('parentNode2', parentNode)
-            console.log('parentNode3', tableData.value)
+      const children = node._cachedChildren
+      if (Array.isArray(children) && children.length > 0) {
+        const remaining = children.filter((child) => !removeSet.has(child.event_id))
+        if (remaining.length !== children.length) {
+          if (remaining.length === 0) {
+            // 所有子项都已关闭，移除根节点
+            treeData.splice(i, 1)
+            expandedNext.delete(node.event_id)
+            delete countsNext[node.event_id]
+            continue
+          }
+          node._cachedChildren = remaining
+          updateRootNodeStatistics(node)
+          if (expandedNext.has(node.event_id)) {
+            countsNext[node.event_id] = Math.min(countsNext[node.event_id] ?? CHILD_PAGE_SIZE, remaining.length)
           }
         }
-        // 如果有变化，标记需要更新
-        if (hasChanges) {
-          rootNodesToUpdate.add(node.event_id)
-
-          // 如果缓存数组为空，删除该属性
-          if (node._cachedChildren.length === 0) {
-            delete node._cachedChildren
-          }
-        }
-      }
-      // 更新根节点的统计信息
-      updateRootNodeStatistics(node)
-
-      // 检查是否应该移除根节点（当所有子节点都被移除后）
-      const hasChildren = (node.children && node.children.length > 0) || (node._cachedChildren && node._cachedChildren.length > 0)
-
-      if (!hasChildren) {
-        // 所有子节点都已被移除，删除根节点
-        console.log('所有子节点已关闭，移除根节点:', node.event_id)
-        // 清除该根节点的展开状态记录
-        if (expandedRows.value.has(node.event_id)) {
-          expandedRows.value.delete(node.event_id)
-
-          console.log('已清除展开状态记录:', node.event_id)
-        }
-        treeData.splice(i, 1)
-      }
-    } else {
-      console.log('非根节点:', node.event_id)
-      // 非根节点的处理（如果是普通节点）
-      if (eventIdsToRemove.includes(node.event_id)) {
-        treeData.splice(i, 1)
-        continue
-      }
-
-      // 递归处理子节点
-      if (node.children && node.children.length > 0) {
-        removeNodesFromTree(node.children, eventIdsToRemove)
-
-        // 如果子节点都被移除了，清理空的 children 数组
-        if (node.children.length === 0) {
-          delete node.children
-        }
-      }
-    }
-  }
-  // 强制更新有变化的根节点的 children 引用，触发响应式更新
-  if (rootNodesToUpdate.size > 0) {
-    nextTick(() => {
-      rootNodesToUpdate.forEach((eventId) => {
-        const rootNode = treeData.find((node) => node.event_id === eventId)
-        if (rootNode && rootNode._cachedChildren) {
-          // 重新赋值 children，触发响应式更新
-          const cachedChildren = [...rootNode._cachedChildren]
-          // 限制为前 50 条
-          rootNode.children = cachedChildren.slice(0, 50)
-          console.log(`更新根节点 ${eventId} 的 children，数量：${rootNode.children.length}`)
-          // 更新懒加载映射表中的子节点数据为最新的_cachedChildren
-          if (lazyTreeNodeMap[eventId]) {
-            lazyTreeNodeMap[eventId] = [...cachedChildren.slice(0, 50)]
-            console.log(`更新懒加载映射表 ${eventId}，数量：${cachedChildren.length}`)
-          }
-        }
-      })
-    })
-  }
-}
-
-// 懒加载子节点的处理函数
-const loadTreeNode = (row, treeNode, resolve) => {
-  // const id = row.event_id
-  // recordNodes.set(id, { row, treeNode, resolve })
-  console.log('loadTreeNode:', row)
-  console.log('加载子节点:', row.event_id)
-  // 模拟异步加载延迟
-  setTimeout(() => {
-    try {
-      console.log('row:', row)
-      // 获取缓存的子节点数据
-      const children = loadLazyChildren(row)
-      console.log('children:', children)
-      console.log('tableData:', tableData.value)
-      if (children && children.length > 0) {
-        // 对子节点进行排序
-        const sortedChildren = [...children].sort((a, b) => {
-          // 按严重级别和时间排序
-          const severityOrder = { 严重: 3, 重要: 2, 一般: 1, 普通: 0 }
-          const severityDiff = severityOrder[b.severity] - severityOrder[a.severity]
-          if (severityDiff !== 0) return severityDiff
-
-          return new Date(b.occurrenceTime) - new Date(a.occurrenceTime)
-        })
-        // 限制为前 50 条
-        const limitedSortedChildren = sortedChildren.slice(0, 50)
-        // 限制加载数量为前 50 条
-        tableData.value = tableData.value.map((node) => {
-          if (node.event_id === row.event_id) {
-            // 节点懒加载后将根节点的children属性赋予_cachedChildren的值
-            node.children = limitedSortedChildren
-          }
-          return node
-        })
-        // 在 resolve 之前，确保 blinkTrigger 为 true，使子节点与根节点闪烁同步
-        // 先关闭闪烁
-        blinkTrigger.value = false
-        console.log(`加载了 ${sortedChildren.length} 个子节点`)
-        resolve(sortedChildren)
-        // 等待 DOM 更新后，再开启闪烁，这样所有子节点的动画会同步
-        nextTick(() => {
-          // 短暂延迟后重新开启闪烁，确保所有子节点都已渲染
-          setTimeout(() => {
-            blinkTrigger.value = true
-            console.log('懒加载完成，同步闪烁状态')
-          }, 50)
-        })
       } else {
-        resolve([])
+        treeData.splice(i, 1)
+        expandedNext.delete(node.event_id)
+        delete countsNext[node.event_id]
       }
-    } catch (error) {
-      console.error('加载子节点失败:', error)
-      resolve([])
+    } else if (removeSet.has(node.event_id)) {
+      treeData.splice(i, 1)
     }
-  }, 300) // 300ms 模拟网络延迟
+  }
+
+  expandedRootIds.value = expandedNext
+  loadedChildCounts.value = countsNext
+  // 触发依赖 tableData 的响应式更新
+  if (tableData.value === treeData) {
+    tableData.value = [...treeData]
+  }
 }
 
 // 从平面数组中移除节点的辅助函数
@@ -1688,95 +1796,41 @@ const getLatestTime = (children) => {
     return currentTime > latestTime ? alarm.occurrenceTime : latest
   }, '1970-01-01 00:00:00')
 }
-// 添加防循环标志
+// 添加防循环标志（非聚合模式使用）
 let isSyncingSelection = false
-// 展开状态管理：使用 Set 数据结构存储已展开行的 event_id，自动去重，查找效率高
-const expandedRows = ref(new Set())
 
-// 切换行展开和折叠状态
-const toggleRowExpansion = async (row) => {
-  // 确保在聚合模式下才处理展开
+// 切换根节点展开/折叠：首次展开直接加载默认 20 条子项（数据已在内存，无需人为延迟）
+const toggleRowExpansion = (row) => {
   if (!isAggregate.value) return
-  // 折叠逻辑
-  if (expandedRows.value.has(row.event_id)) {
-    // 从集合中删除
-    expandedRows.value.delete(row.event_id)
-    // 调用表格组件收缩方法
-    tableRef.value?.toggleRowExpansion(row, false)
-  } else {
-    // 展开逻辑
-    // 等待DOM更新完成
-    await nextTick()
-    // 展开前先同步图标闪烁状态
-    blinkTrigger.value = false
-    // 添加到展开集合
-    expandedRows.value.add(row.event_id)
-    // 调用表格组件展开方法
-    tableRef.value?.toggleRowExpansion(row, true)
+  const rootId = row.event_id
+  const originalRoot = findRootById(rootId) || row
+  const children = getCachedChildren(originalRoot)
 
-    // 等待展开完成
-    await nextTick()
-    // 展开后重新图标同步
-    blinkTrigger.value = true
+  if (expandedRootIds.value.has(rootId)) {
+    const next = new Set(expandedRootIds.value)
+    next.delete(rootId)
+    expandedRootIds.value = next
+    tableRef.value?.toggleRowExpansion(originalRoot, false)
+    return
   }
+  if (children.length === 0 || loadingRootIds.value.has(rootId)) return
+
+  const nextExpanded = new Set(expandedRootIds.value)
+  nextExpanded.add(rootId)
+  expandedRootIds.value = nextExpanded
+  if (!loadedChildCounts.value[rootId]) {
+    loadedChildCounts.value = {
+      ...loadedChildCounts.value,
+      [rootId]: Math.min(CHILD_PAGE_SIZE, children.length),
+    }
+  }
+  // 立即展开，子项面板同帧渲染
+  tableRef.value?.toggleRowExpansion(originalRoot, true)
 }
-// 检查行是否展开
+
+// 检查根节点是否展开
 const isRowExpanded = (row) => {
-  return expandedRows.value.has(row.event_id)
-}
-// 优化聚合模式下子节点序号计算（支持懒加载）
-const getChildNodeIndex = (row) => {
-  // 非聚合模式直接返回空字符串
-  if (!isAggregate.value) return ''
-
-  // 检查是否为根节点
-  if (row.hasChildren) {
-    return ''
-  }
-
-  // 在整个表格数据中查找包含该子节点的根节点
-  // 使用递归方式在整个树结构中查找
-  const findRootNodeWithChild = (data, targetEventId) => {
-    for (const node of data) {
-      // 检查当前节点是否为根节点且包含目标子节点
-      if (node.hasChildren) {
-        // 检查已加载的子节点
-        if (node.children && node.children.some((child) => child.event_id === targetEventId)) {
-          return { rootNode: node, children: node.children }
-        }
-        // 检查缓存的子节点（未展开的情况）
-        if (node._cachedChildren && node._cachedChildren.some((child) => child.event_id === targetEventId)) {
-          return { rootNode: node, children: node._cachedChildren }
-        }
-      }
-
-      // 递归检查已展开的子节点树结构
-      if (node.children && node.children.length > 0) {
-        const result = findRootNodeWithChild(node.children, targetEventId)
-        if (result) return result
-      }
-    }
-    return null
-  }
-
-  // 在完整的表格数据中查找（而不仅仅是当前页）
-  const result = findRootNodeWithChild(tableData.value, row.event_id)
-
-  if (!result || !result.children) {
-    console.warn('未找到子节点的父节点:', row.event_id)
-    return ''
-  }
-
-  // 在找到的子节点数组中计算序号（从1开始）
-  let childIndex = 1
-  for (const child of result.children) {
-    if (child.event_id === row.event_id) {
-      return childIndex
-    }
-    childIndex++
-  }
-
-  return ''
+  return expandedRootIds.value.has(row.event_id)
 }
 
 // 处理父子节点联动选择的函数
@@ -1939,6 +1993,12 @@ const handleClick = (tab, event) => {
 onUnmounted(() => {
   stopBlinkTimer()
   clearExpandStates()
+  clearAggregateSelection()
+  clearVirtualSelection()
+  if (tableResizeObserver) {
+    tableResizeObserver.disconnect()
+    tableResizeObserver = null
+  }
   // 清空当前选择行
   selectedRows.value = []
   tableRef.value?.clearSelection()
@@ -1950,15 +2010,16 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="item-page-container">
+  <div class="item-page-container" ref="itemPageRef">
     <!-- 工具栏 -->
     <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px">
       <!-- 左侧：全选/反选按钮 -->
-      <div style="display: flex; align-items: center; gap: 10px">
+      <div style="display: flex; align-items: center; gap: 10px; position: relative">
         <span style="font-size: 14px; font-weight: 600; color: #303133; user-select: none">告警列表</span>
         <span style="width: 1px; height: 24px; background: #e2e8f0; margin: 0 12px"></span>
         <el-button type="info" plain @click="handleSelectAll">全选</el-button>
         <el-button type="info" plain @click="handleReverseSelection">反选</el-button>
+        <span v-if="selectedRows.length > 0" class="selected-count-tip">已选 {{ selectedRows.length }} 条</span>
       </div>
 
       <!-- 中间：搜索框 + 聚合开关 -->
@@ -1974,9 +2035,10 @@ onUnmounted(() => {
         <el-switch
           v-model="isAggregate"
           v-if="permissionStore.hasPermission('alarm:aggregation')"
-          class="ml-2"
+          class="aggregate-switch"
+          size="small"
           inline-prompt
-          width="60"
+          width="52"
           active-text="聚合"
           inactive-text="不聚合"
         />
@@ -1998,52 +2060,94 @@ onUnmounted(() => {
       </div>
     </div>
     <!-- 表格 -->
-    <div class="table-container">
+    <div class="table-container" ref="tableContainerRef">
       <!-- 全局加载遮罩 -->
-      <div v-if="globalLoading" class="global-loading-overlay">
-        <div class="loading-content">
-          <div class="loading-text">正在切换表格模式...</div>
+      <transition name="mode-fade">
+        <div v-if="globalLoading" class="global-loading-overlay">
+          <div class="loading-content">
+            <span class="loading-spinner"></span>
+            <div class="loading-texts">
+              <div class="loading-title">{{ isAggregate ? '正在切换到聚合视图' : '正在切换到列表视图' }}</div>
+              <div class="loading-subtitle">正在整理告警数据，请稍候…</div>
+            </div>
+          </div>
         </div>
-      </div>
+      </transition>
 
       <!-- 统一的表格（支持虚拟滚动） -->
       <el-table
         ref="tableRef"
-        :data="isAggregate ? currentPageData : (pageSize > 10 ? virtualDataWithSpacers : virtualData)"
+        :data="displayTableData"
+        :height="tableViewportHeight > 0 ? tableViewportHeight : '100%'"
         :size="'small'"
-        :row-style="({ row }) => row.__spacer__ ? { height: row.__height__ + 'px', padding: 0 } : { height: '45px' }"
-        :row-class-name="({ row }) => row.__spacer__ ? 'spacer-row' : getRowClassName({ row })"
+        :row-style="getTableRowStyle"
+        :row-class-name="getTableRowClassName"
         style="width: 100%; font-size: 13px; color: #303133"
         :cell-style="({ column, row }) => {
           if (row.__spacer__) return { padding: 0, border: 'none' }
-          return column.prop === 'alarm_details' ? { textAlign: 'left', padding: '6px 14px' } : { textAlign: 'center', padding: '6px 0' }
+          if (column.prop === 'alarm_details') return { textAlign: 'left', padding: '6px 14px' }
+          return { textAlign: 'center', padding: '6px 0' }
         }"
         :header-cell-style="{ textAlign: 'center', background: '#f1f5f9', color: '#64748b', fontWeight: '600', fontSize: '12px', padding: '10px 0' }"
         row-key="event_id"
-        :tree-props="{ children: 'children', hasChildren: 'hasChildren' }"
         @selection-change="handleSelectionChange"
         @sort-change="handleSortChange"
         v-loading="loading"
-        lazy
-        :load="loadTreeNode"
         @select="handleRowSelect"
         :select-on-indeterminate="false"
         @select-all="handleSelectAllHeader"
         @scroll="handleTableScroll"
       >
-        <el-table-column type="selection" reserve-selection min-width="2%" :resizable="false" />
-        <!--        <el-table-column prop="ID" label="聚合" min-width="4%" :resizable="false" />-->
+        <!-- 统一自定义多选列：所有模式/分页大小列结构一致，避免切换每页条数时列重算导致行高跳动 -->
+        <el-table-column label="" width="46" align="center" :resizable="false" class-name="agg-select-column">
+          <template #header>
+            <el-checkbox
+              v-if="isAggregate"
+              :model-value="isPageAllSelected"
+              :indeterminate="isPageIndeterminate"
+              :disabled="currentPageData.length === 0"
+              @change="toggleSelectAllAggregate"
+            />
+            <el-checkbox
+              v-else
+              :model-value="isVirtualPageAllSelected"
+              :indeterminate="isVirtualPageIndeterminate"
+              :disabled="currentPageData.length === 0"
+              @change="toggleSelectAllVirtual"
+            />
+          </template>
+          <template #default="{ row }">
+            <span v-if="row.__spacer__"></span>
+            <!-- 聚合模式：根节点全选/半选其下所有子项 -->
+            <el-checkbox
+              v-else-if="isAggregate"
+              :model-value="isRootChecked(row.event_id)"
+              :indeterminate="isRootIndeterminate(row.event_id)"
+              :disabled="getTotalChildCount(row) === 0"
+              @click.stop
+              @change="(val) => toggleRootSelection(row, val)"
+            />
+            <!-- 非聚合虚拟滚动模式：行多选框 -->
+            <el-checkbox
+              v-else
+              :model-value="isVirtualRowSelected(row.event_id)"
+              @click.stop
+              @change="(val) => toggleVirtualRowSelection(row, val)"
+            />
+          </template>
+        </el-table-column>
         <!-- 自定义展开列 -->
-        <el-table-column v-if="isAggregate" label="聚合" min-width="4%" :resizable="false">
+        <el-table-column v-if="isAggregate" label="聚合" width="60" align="center" :resizable="false">
           <template #default="{ row }">
             <div class="expand-column" @click.stop="toggleRowExpansion(row)">
               <el-button
                 v-if="row.hasChildren"
-                :icon="isRowExpanded(row) ? Minus : Plus"
+                :icon="isRootLoading(row.event_id) ? Loading : isRowExpanded(row) ? Minus : Plus"
                 circle
                 size="small"
                 class="expand-btn"
-                :class="{ expanded: isRowExpanded(row) }"
+                :class="{ expanded: isRowExpanded(row), 'is-loading-icon': isRootLoading(row.event_id) }"
+                :disabled="isRootLoading(row.event_id)"
               />
               <div v-else class="empty-expand"></div>
             </div>
@@ -2051,33 +2155,15 @@ onUnmounted(() => {
         </el-table-column>
         <!--        <el-table-column label="序号" type="index" :index="(index) => (currentPage - 1) * pageSize + index + 1" min-width="4%" :resizable="false" />-->
         <el-table-column label="序号" min-width="5%" :resizable="false">
-          <template #default="{ row, $index }">
+          <template #default="{ row }">
             <!-- 空白行不显示序号 -->
             <span v-if="row.__spacer__"></span>
-            <span
-              v-else
-              :class="{ 'root-node-index': isAggregate && row.hasChildren }"
-              :style="{
-                backgroundColor: isAggregate && row.hasChildren ? '#409eff' : 'transparent',
-                color: isAggregate && row.hasChildren ? 'white' : 'inherit',
-                padding: isAggregate && row.hasChildren ? '2px 6px' : '0',
-                borderRadius: isAggregate && row.hasChildren ? '4px' : '0',
-              }"
-            >
-              <span v-if="isAggregate">
-                <!-- 聚合模式：根节点显示子节点个数，子节点显示独立序号 -->
-                <span v-if="row.hasChildren">
-                  {{ row._cachedChildren ? row._cachedChildren.length : row.children ? row.children.length : 0 }}
-                </span>
-                <span v-else>
-                  {{ getChildNodeIndex(row) }}
-                </span>
-              </span>
-              <span v-else>
-                <!-- 非聚合模式：正常序号 -->
-                <!-- 通过event_id在tableData中查找真实索引 -->
-                {{ getRealRowIndex(row) }}
-              </span>
+            <span v-else-if="isAggregate" class="root-count-badge" :title="`共 ${getTotalChildCount(row)} 条告警`">
+              {{ getTotalChildCount(row) }}
+            </span>
+            <span v-else>
+              <!-- 非聚合模式：正常序号 -->
+              {{ getRealRowIndex(row) }}
             </span>
           </template>
         </el-table-column>
@@ -2087,6 +2173,12 @@ onUnmounted(() => {
           <template #default="{ row }">
             <!-- 空白行不显示内容 -->
             <div v-if="row.__spacer__"></div>
+            <div
+              v-else-if="isAggregate"
+              class="alarm-content-cell root-alarm-content"
+              :title="row.alarm_details"
+              v-html="highlightText(row.alarm_details)"
+            ></div>
             <div
               v-else
               class="alarm-content-cell"
@@ -2117,10 +2209,8 @@ onUnmounted(() => {
             >
               <span
                 class="severity-indicator-small"
-                :style="{
-                  backgroundColor: getSeverityColor(scope.row.severity),
-                  opacity: (blinkTrigger && scope.row.severity === '严重' && scope.row.state !== '已关闭') ? blinkOpacity : 1
-                }"
+                :class="{ 'severity-blink': blinkTrigger && scope.row.severity === '严重' && scope.row.state !== '已关闭' }"
+                :style="{ backgroundColor: getSeverityColor(scope.row.severity) }"
               ></span>
               {{ scope.row.severity }}
             </el-tag>
@@ -2130,6 +2220,7 @@ onUnmounted(() => {
           <template #default="{ row }">
             <!-- 空白行不显示内容 -->
             <div v-if="row.__spacer__"></div>
+            <span v-else-if="isAggregate" class="root-placeholder">—</span>
             <el-tag
               v-else
               :type="getStateType(row.state)"
@@ -2159,6 +2250,7 @@ onUnmounted(() => {
           <template #default="{ row }">
             <!-- 空白行不显示内容 -->
             <div v-if="row.__spacer__"></div>
+            <span v-else-if="isAggregate" class="root-placeholder">—</span>
             <el-button v-else type="primary" class="truncate-button" plain @click="handleView(row)" style="max-width: 100%; overflow: hidden; padding: 4px 8px; font-size: 12px; min-height: 28px; height: 28px">
               <span v-html="highlightText(row.object)"></span>
             </el-button>
@@ -2219,6 +2311,155 @@ onUnmounted(() => {
                   </el-dropdown-menu>
                 </template>
               </el-dropdown>
+            </div>
+          </template>
+        </el-table-column>
+        <!-- 聚合模式：展开行内部渲染子项面板，独立滚动（滚动只作用于当前展开的子项） -->
+        <el-table-column v-if="isAggregate" type="expand" width="1" class-name="aggregate-expand-column">
+          <template #default="{ row }">
+            <div class="aggregate-children-panel">
+              <div class="children-panel-head">
+                <span class="children-panel-title">
+                  <span class="children-panel-dot" :style="{ backgroundColor: getSeverityColor(row.severity) }"></span>
+                  告警明细
+                </span>
+                <span class="children-panel-count">
+                  已显示 {{ getLoadedChildren(row).length }} / {{ getTotalChildCount(row) }} 条
+                </span>
+              </div>
+              <el-scrollbar
+                class="children-scroll"
+                max-height="360px"
+                @scroll="(e) => handleChildrenScroll(e, row.event_id)"
+                @wheel.stop
+                :ref="(el) => registerChildrenScrollbar(row.event_id, el)"
+              >
+                <table class="children-table">
+                  <thead>
+                    <tr>
+                      <th style="width: 44px"></th>
+                      <th style="width: 52px">序号</th>
+                      <th class="col-alarm">告警内容</th>
+                      <th style="width: 86px">级别</th>
+                      <th style="width: 82px">状态</th>
+                      <th style="width: 120px">业务系统</th>
+                      <th style="width: 80px">分类</th>
+                      <th style="width: 130px">主机名</th>
+                      <th style="width: 120px">IP地址</th>
+                      <th style="width: 158px">发生时间</th>
+                      <th style="width: 158px">处理时间</th>
+                      <th style="width: 62px">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="(child, idx) in getLoadedChildren(row)" :key="child.event_id" class="children-data-row" :class="getRowClassName({ row: child })">
+                      <td class="col-check">
+                        <el-checkbox
+                          :model-value="isChildSelected(child.event_id)"
+                          @click.stop
+                          @change="(val) => toggleChildSelection(child, val)"
+                        />
+                      </td>
+                      <td class="col-index">{{ idx + 1 }}</td>
+                      <td class="col-alarm">
+                        <div
+                          class="alarm-content-cell"
+                          :title="child.alarm_details"
+                          :style="{
+                            color: child.severity === '严重' ? '#dc2626' : 'inherit',
+                            fontWeight: child.severity === '严重' ? '600' : '400'
+                          }"
+                          v-html="highlightText(child.alarm_details)"
+                        ></div>
+                      </td>
+                      <td>
+                        <el-tag
+                          size="small"
+                          effect="light"
+                          round
+                          class="severity-tag"
+                          :style="{
+                            backgroundColor: getSeverityBgColor(child.severity),
+                            borderColor: getSeverityBorderColor(child.severity),
+                            color: getSeverityTextColor(child.severity)
+                          }"
+                        >
+                          <span
+                            class="severity-indicator-small"
+                            :class="{ 'severity-blink': blinkTrigger && child.severity === '严重' && child.state !== '已关闭' }"
+                            :style="{ backgroundColor: getSeverityColor(child.severity) }"
+                          ></span>
+                          {{ child.severity }}
+                        </el-tag>
+                      </td>
+                      <td>
+                        <el-tag :type="getStateType(child.state)" size="small" effect="light" round>
+                          {{ child.state }}
+                        </el-tag>
+                      </td>
+                      <td class="text-ellipsis" :title="child.system_name">{{ child.system_name || '-' }}</td>
+                      <td class="text-ellipsis" :title="child.category">{{ child.category || '-' }}</td>
+                      <td class="col-object">
+                        <el-button
+                          type="primary"
+                          class="truncate-button"
+                          plain
+                          size="small"
+                          @click="handleView(child)"
+                          style="max-width: 100%; overflow: hidden; padding: 2px 6px; font-size: 12px; min-height: 24px; height: 24px"
+                        >
+                          <span v-html="highlightText(child.object)"></span>
+                        </el-button>
+                      </td>
+                      <td class="text-ellipsis" :title="child.ip">{{ child.ip || '-' }}</td>
+                      <td class="text-ellipsis" :title="child.occurrenceTime">{{ child.occurrenceTime || '-' }}</td>
+                      <td class="text-ellipsis" :title="child.processingTime">{{ child.processingTime || '-' }}</td>
+                      <td class="col-op">
+                        <el-dropdown trigger="click">
+                          <el-button type="primary" :icon="Edit" size="small"></el-button>
+                          <template #dropdown>
+                            <el-dropdown-menu style="user-select: none">
+                              <el-dropdown-item @click="handleView(child)" style="color: #409eff; font-weight: bold"> 查看 </el-dropdown-item>
+                              <el-dropdown-item
+                                :disabled="child.state === '已关闭'"
+                                @click="handleClose(child)"
+                                :class="{ isActive: !(child.state === '已关闭') }"
+                              >
+                                关闭
+                              </el-dropdown-item>
+                              <el-dropdown-item
+                                :disabled="child.state === '已关闭' || child.state === '已分派'"
+                                @click="handleCreateTicket(child)"
+                                :class="{ isActive: !(child.state === '已关闭' || child.state === '已分派') }"
+                              >
+                                触发工单
+                              </el-dropdown-item>
+                              <el-dropdown-item
+                                :disabled="child.state === '已关闭'"
+                                @click="suspend(child)"
+                                :class="{ isActive: !(child.state === '已关闭') }"
+                              >
+                                {{ child.state === '已挂起' ? '取消挂起' : '挂起' }}
+                              </el-dropdown-item>
+                            </el-dropdown-menu>
+                          </template>
+                        </el-dropdown>
+                      </td>
+                    </tr>
+                    <tr v-if="getLoadedChildren(row).length < getTotalChildCount(row)" class="children-load-more-row">
+                      <td colspan="12">
+                        <div class="load-more-row-inner">
+                          <span class="load-more-trigger">
+                            <span class="load-more-text">
+                              已显示 {{ getLoadedChildren(row).length }} / {{ getTotalChildCount(row) }} 条，继续向下滚动加载更多
+                            </span>
+                          </span>
+                        </div>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </el-scrollbar>
             </div>
           </template>
         </el-table-column>
@@ -2572,14 +2813,21 @@ onUnmounted(() => {
   margin-top: 12px;
 }
 
-/* 表格容器样式：防止表格行多时溢出 */
+/* 表格容器样式：固定高度容器，由 el-table 内部 body 区域滚动（表头固定） */
 .table-container {
   flex: 1;
-  overflow: auto;
+  min-height: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   padding: 10px 0;
   position: relative; /* 添加相对定位,用于切换聚合模式时遮罩层定位 */
+}
+
+/* el-table 使用计算出的固定像素高度，内部滚动，避免模式切换时高度跳动 */
+.table-container :deep(.el-table) {
+  flex: 0 0 auto;
+  min-height: 0;
 }
 
 /* 空白行（虚拟滚动占位行）样式 */
@@ -2630,6 +2878,11 @@ onUnmounted(() => {
   flex-shrink: 0;
   margin-right: 5px;
   transition: opacity 0.15s ease;
+}
+
+/* 严重告警闪烁：通过 CSS 变量驱动，避免每 500ms 触发整表重新渲染 */
+.severity-blink {
+  opacity: var(--blink-opacity, 1);
 }
 /* 告警状态颜色 */
 .status-unprocessed {
@@ -2815,33 +3068,76 @@ onUnmounted(() => {
   border-radius: 4px;
   font-weight: bold;
 }
-/* 全局加载遮罩样式 */
+/* 全局加载遮罩样式：轻量半透明磨砂 + 紧凑卡片 */
 .global-loading-overlay {
   position: absolute;
-  top: 0;
-  left: 0;
-  width: 100%;
-  height: 100%;
-  background-color: rgba(255, 255, 255, 0.98);
+  inset: 0;
   z-index: 1000;
   display: flex;
   justify-content: center;
   align-items: center;
+  background-color: rgba(248, 250, 252, 0.94);
+  backdrop-filter: blur(4px);
+  border-radius: 8px;
 }
 
 .loading-content {
-  text-align: center;
-  padding: 20px;
-  background: white;
-  border-radius: 8px;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
-  min-width: 300px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 16px 22px;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  box-shadow: 0 10px 30px rgba(15, 23, 42, 0.12);
 }
 
-.loading-text {
-  margin-top: 10px;
-  color: #6cbc45;
-  font-size: 15px;
+.loading-spinner {
+  width: 26px;
+  height: 26px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  border: 3px solid #dbeafe;
+  border-top-color: #409eff;
+  animation: mode-spin 0.8s linear infinite;
+}
+
+@keyframes mode-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.loading-texts {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  text-align: left;
+}
+
+.loading-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: #1e293b;
+  line-height: 1.3;
+  user-select: none;
+}
+
+.loading-subtitle {
+  font-size: 12px;
+  color: #94a3b8;
+  line-height: 1.3;
+  user-select: none;
+}
+
+.mode-fade-enter-active,
+.mode-fade-leave-active {
+  transition: opacity 0.18s ease;
+}
+
+.mode-fade-enter-from,
+.mode-fade-leave-to {
+  opacity: 0;
 }
 :deep(.el-dropdown-menu__item.isActive) {
   color: #409eff !important;
@@ -2898,6 +3194,447 @@ onUnmounted(() => {
   text-overflow: ellipsis;
   white-space: nowrap;
   width: 100%;
+}
+
+/* ==================== 聚合模式表格样式优化 ==================== */
+.selected-count-tip {
+  position: absolute;
+  left: 100%;
+  top: 50%;
+  transform: translateY(-50%);
+  margin-left: 10px;
+  font-size: 12px;
+  color: #2563eb;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  padding: 1px 8px;
+  border-radius: 10px;
+  user-select: none;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 1;
+}
+
+/* 自定义多选列 */
+:deep(.agg-select-column .cell) {
+  padding: 0 !important;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+:deep(.agg-select-column .el-checkbox) {
+  margin-right: 0;
+  height: auto;
+}
+
+:deep(.el-table__body .el-checkbox) {
+  height: auto;
+}
+
+/* 聚合根节点行 */
+:deep(.el-table__body tr.aggregate-root-row > td) {
+  background: #f8fafc;
+  border-top: 1px solid #e2e8f0;
+  border-bottom: 1px solid #e5e7eb;
+  font-weight: 600;
+  color: #1e293b;
+}
+
+:deep(.el-table__body tr.aggregate-root-row > td:first-child) {
+  box-shadow: inset 3px 0 0 #409eff;
+}
+
+:deep(.el-table__body tr.aggregate-root-row:hover > td) {
+  background: #eff6ff !important;
+}
+
+/* 聚合子项行 */
+:deep(.el-table__body tr.aggregate-child-row > td) {
+  background: #ffffff;
+  font-size: 12.5px;
+  color: #475569;
+  border-bottom: 1px solid #f1f5f9;
+}
+
+:deep(.el-table__body tr.aggregate-child-row > td:first-child) {
+  box-shadow: inset 3px 0 0 #e2e8f0;
+}
+
+:deep(.el-table__body tr.aggregate-child-row.row-critical > td:first-child) {
+  box-shadow: inset 3px 0 0 #dc2626;
+}
+
+:deep(.el-table__body tr.aggregate-child-row.row-major > td:first-child) {
+  box-shadow: inset 3px 0 0 #ea580c;
+}
+
+:deep(.el-table__body tr.aggregate-child-row.row-warning > td:first-child) {
+  box-shadow: inset 3px 0 0 #f59e0b;
+}
+
+:deep(.el-table__body tr.aggregate-child-row.row-info > td:first-child) {
+  box-shadow: inset 3px 0 0 #0ea5e9;
+}
+
+:deep(.el-table__body tr.aggregate-child-row:hover > td) {
+  background: #f8fafc !important;
+}
+
+/* 根节点展开按钮（小号轻量样式） */
+.expand-btn {
+  width: 20px;
+  height: 20px;
+  min-height: 20px;
+  padding: 0;
+  border: 1px solid #dbe3ec;
+  background: #ffffff;
+  color: #409eff;
+  box-shadow: none;
+  transition: all 0.2s ease;
+}
+
+.expand-btn:hover {
+  background: #ecf5ff;
+  border-color: #a0cfff;
+  color: #409eff;
+}
+
+.expand-btn.expanded {
+  background: #409eff;
+  border-color: #409eff;
+  color: #ffffff;
+}
+
+.expand-btn.is-loading-icon {
+  opacity: 0.75;
+}
+
+.expand-btn :deep(.el-icon) {
+  font-size: 10px;
+}
+
+/* 子项缩进与连接线 */
+.child-indent {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+}
+
+.child-indent::before {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: #e2e8f0;
+}
+
+.child-dot {
+  position: relative;
+  z-index: 1;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #cbd5e1;
+  box-shadow: 0 0 0 2px #ffffff;
+}
+
+/* 根节点子项数量徽标 */
+.root-count-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, #409eff, #2563eb);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  box-sizing: border-box;
+}
+
+.child-index {
+  font-size: 12px;
+  color: #94a3b8;
+}
+
+.root-alarm-content {
+  color: #1e293b;
+  font-weight: 600;
+}
+
+.child-alarm-content {
+  padding-left: 2px;
+}
+
+.root-placeholder {
+  color: #94a3b8;
+}
+
+/* 加载更多占位行 */
+:deep(.el-table__body tr.load-more-row > td) {
+  background: #f8fafc;
+  padding: 0 !important;
+  border-bottom: 1px solid #eef2f7;
+}
+
+:deep(.el-table__body tr.load-more-row:hover > td) {
+  background: #f1f5f9 !important;
+}
+
+.load-more-row-inner {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+}
+
+.load-more-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #64748b;
+  font-size: 12px;
+  user-select: none;
+  line-height: 1.2;
+}
+
+.load-more-icon {
+  font-size: 14px;
+  color: #409eff;
+}
+
+/* ==================== 聚合展开子项面板（内部独立滚动） ==================== */
+:deep(.aggregate-expand-column) {
+  width: 1px !important;
+  padding: 0 !important;
+  border-right: none !important;
+}
+
+:deep(.aggregate-expand-column .cell) {
+  display: none;
+}
+
+:deep(.el-table__expanded-cell) {
+  padding: 0 !important;
+  background: #f8fafc;
+}
+
+.aggregate-children-panel {
+  padding: 8px 16px 12px 24px;
+  box-sizing: border-box;
+}
+
+.children-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 4px 8px;
+}
+
+.children-panel-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #334155;
+  user-select: none;
+}
+
+.children-panel-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.children-panel-count {
+  font-size: 12px;
+  color: #64748b;
+  user-select: none;
+}
+
+.children-scroll {
+  max-height: 360px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  overflow: hidden;
+}
+
+.children-scroll :deep(.el-scrollbar__wrap) {
+  max-height: 360px;
+  overscroll-behavior: contain;
+  overflow-x: auto;
+}
+
+.children-scroll :deep(.el-scrollbar__bar) {
+  opacity: 1;
+  z-index: 5;
+}
+
+.children-scroll :deep(.el-scrollbar__bar.is-horizontal) {
+  height: 6px;
+  left: 4px;
+  right: 4px;
+  bottom: 2px;
+}
+
+.children-scroll :deep(.el-scrollbar__bar.is-vertical) {
+  width: 6px;
+  top: 4px;
+  bottom: 4px;
+  right: 2px;
+}
+
+.children-scroll :deep(.el-scrollbar__thumb) {
+  background-color: rgba(100, 116, 139, 0.35);
+  border-radius: 3px;
+  opacity: 1;
+  transition: background-color 0.2s ease;
+}
+
+.children-scroll :deep(.el-scrollbar__thumb:hover) {
+  background-color: rgba(100, 116, 139, 0.55);
+}
+
+/* 聚合模式切换开关：紧凑样式，避免视觉突兀 */
+.aggregate-switch {
+  --el-switch-on-color: #409eff;
+  --el-switch-off-color: #cbd5e1;
+  font-weight: 500;
+}
+
+.aggregate-switch :deep(.el-switch__core) {
+  min-width: 52px !important;
+  height: 22px;
+  line-height: 22px;
+  border-radius: 11px;
+}
+
+.aggregate-switch :deep(.el-switch__action) {
+  width: 16px;
+  height: 16px;
+}
+
+.aggregate-switch :deep(.el-switch__inner) {
+  font-size: 11px;
+  line-height: 20px;
+}
+
+.children-table {
+  width: 100%;
+  min-width: 1400px;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: 12.5px;
+  color: #475569;
+}
+
+.children-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: #f1f5f9;
+  color: #64748b;
+  font-weight: 600;
+  font-size: 12px;
+  padding: 8px 6px;
+  text-align: center;
+  border-bottom: 1px solid #e2e8f0;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.children-table thead th.col-alarm {
+  text-align: left;
+  padding-left: 10px;
+}
+
+.children-table tbody td {
+  padding: 6px;
+  text-align: center;
+  vertical-align: middle;
+  border-bottom: 1px solid #f1f5f9;
+}
+
+.children-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.children-table td.col-alarm {
+  text-align: left;
+  padding-left: 10px;
+}
+
+.children-table td.col-check {
+  padding-left: 0;
+  padding-right: 0;
+}
+
+.children-table td.col-check .el-checkbox {
+  margin-right: 0;
+  height: auto;
+}
+
+.children-table td.col-index {
+  color: #94a3b8;
+}
+
+.children-table td.col-object .el-button {
+  margin: 0;
+}
+
+.children-table td.col-op .el-button {
+  padding: 4px 6px;
+  margin: 0;
+}
+
+.children-table .text-ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.children-data-row td {
+  background: #ffffff;
+  transition: background-color 0.2s ease;
+}
+
+.children-data-row:hover td {
+  background: #f8fafc;
+}
+
+.children-data-row.row-critical td:first-child {
+  box-shadow: inset 3px 0 0 #dc2626;
+}
+
+.children-data-row.row-major td:first-child {
+  box-shadow: inset 3px 0 0 #ea580c;
+}
+
+.children-data-row.row-warning td:first-child {
+  box-shadow: inset 3px 0 0 #f59e0b;
+}
+
+.children-data-row.row-info td:first-child {
+  box-shadow: inset 3px 0 0 #0ea5e9;
+}
+
+.children-load-more-row td {
+  padding: 10px 0 !important;
+  text-align: center;
+  background: #f8fafc;
 }
 
 /* 搜索结果高亮样式 - v-html 渲染的内容需要用 :deep 穿透 scoped */

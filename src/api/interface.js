@@ -159,7 +159,6 @@ export const searchData = async (searchQuery) => {
     // 发送POST请求到后端API
     const response = await axios.post(`${serverIp.value}/searchData`, params)
     // 获取响应数据
-    console.log('response', response.data)
     const data = response.data.data
     // 获取告警数据的Pinia store
     const alarmStore = useSpeakStore()
